@@ -44,10 +44,52 @@ export interface ConfiguredContractIds {
 
 /** The subset of `deployments/testnet.json` this check reads. */
 export interface DeploymentRecord {
+  schema_version?: number;
   network?: string;
+  network_passphrase?: string;
+  rpc_url?: string;
+  horizon_url?: string;
+  admin?: string;
   escrow_contract_id?: string;
   dispute_contract_id?: string;
   reputation_contract_id?: string;
+  usdc_contract_id?: string;
+  xlm_contract_id?: string;
+  default_asset?: string;
+  assets?: Record<
+    string,
+    {
+      contract_id?: string;
+      symbol?: string;
+      decimals?: number;
+      issuer?: string;
+      asset_code?: string;
+      kind?: string;
+    }
+  >;
+  config?: {
+    escrow?: {
+      admin?: string;
+      dispute_contract?: string;
+      dispute_timeout_seconds?: number;
+      dispute_bond?: string | number;
+      max_active_disputes?: number;
+      paused?: boolean;
+    };
+    dispute?: {
+      admin?: string;
+      arbitrators?: string[];
+      threshold?: number;
+      panel_version?: number;
+      paused?: boolean;
+    };
+    reputation?: {
+      admin?: string;
+      escrow_contract?: string;
+    };
+    default_asset?: string;
+  };
+  deployment?: Record<string, unknown>;
 }
 
 export interface ContractIdMismatch {
@@ -215,27 +257,131 @@ export function checkConfiguredContractIds(
 
 const SIMULATION_ONLY_SOURCE = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 
+export interface OnChainAssetMetadata {
+  symbol?: string;
+  decimals?: number;
+}
+
 export interface OnChainContractSettings {
   escrowDisputeContract?: string;
   escrowDisputeTimeoutSeconds?: number | bigint;
+  escrowAdmin?: string;
+  escrowDisputeBond?: number | bigint | string;
+  escrowMaxActiveDisputes?: number;
+  escrowPaused?: boolean;
   disputeArbitrators?: string[];
   disputeThreshold?: number;
+  disputeAdmin?: string;
+  disputePanelVersion?: number;
+  disputePaused?: boolean;
+  reputationAdmin?: string;
+  reputationEscrowContract?: string;
+  assetMetadata?: Record<string, OnChainAssetMetadata>;
+}
+
+export interface ExpectedAssetMetadata {
+  /** Registry symbol used to key the manifest and backend config. */
+  symbol: string;
+  contractId: string;
+  /** Expected on-chain token symbol; defaults to `symbol` (XLM accepts native). */
+  expectedSymbol?: string;
+  decimals: number;
 }
 
 export interface ExpectedContractSettings {
   escrowContractId?: string;
   disputeContractId?: string;
+  reputationContractId?: string;
+  reputationEscrowContractId?: string;
   arbitratorAddresses?: string[];
   disputeTimeoutSeconds?: number | bigint;
   disputeThreshold?: number;
+  escrowAdmin?: string;
+  disputeAdmin?: string;
+  reputationAdmin?: string;
+  disputeBond?: number | bigint | string;
+  maxActiveDisputes?: number;
+  escrowPaused?: boolean;
+  disputePaused?: boolean;
+  disputePanelVersion?: number;
+  assets?: ExpectedAssetMetadata[];
+}
+
+export interface ExpectedSettingsConfig {
+  ESCROW_CONTRACT_ID: string;
+  DISPUTE_CONTRACT_ID: string;
+  REPUTATION_CONTRACT_ID: string;
+  USDC_CONTRACT_ID: string;
+  XLM_CONTRACT_ID: string;
+  ARBITRATOR_ADDRESSES: string;
+  DEFAULT_ASSET?: string;
+}
+
+/**
+ * Build the expected on-chain settings from backend env plus the committed
+ * deployment manifest. Manifest-only values are included when present so
+ * startup/preflight verification checks the full configured surface.
+ */
+export function expectedContractSettingsFromConfig(
+  config: ExpectedSettingsConfig,
+  record?: DeploymentRecord | null,
+): ExpectedContractSettings {
+  const assets: ExpectedAssetMetadata[] = [];
+  if (config.USDC_CONTRACT_ID) {
+    assets.push({
+      symbol: "USDC",
+      contractId: config.USDC_CONTRACT_ID,
+      expectedSymbol: record?.assets?.USDC?.symbol ?? "USDC",
+      decimals:
+        typeof record?.assets?.USDC?.decimals === "number"
+          ? record.assets.USDC.decimals
+          : 7,
+    });
+  }
+  if (config.XLM_CONTRACT_ID) {
+    assets.push({
+      symbol: "XLM",
+      contractId: config.XLM_CONTRACT_ID,
+      expectedSymbol: record?.assets?.XLM?.symbol ?? "native",
+      decimals:
+        typeof record?.assets?.XLM?.decimals === "number"
+          ? record.assets.XLM.decimals
+          : 7,
+    });
+  }
+  const envArbitrators = config.ARBITRATOR_ADDRESSES.split(",")
+    .map((a) => a.trim())
+    .filter(Boolean);
+  const recordArbitrators = record?.config?.dispute?.arbitrators;
+
+  return {
+    escrowContractId: config.ESCROW_CONTRACT_ID,
+    disputeContractId: config.DISPUTE_CONTRACT_ID,
+    reputationContractId: config.REPUTATION_CONTRACT_ID,
+    reputationEscrowContractId:
+      config.ESCROW_CONTRACT_ID || record?.config?.reputation?.escrow_contract,
+    arbitratorAddresses:
+      envArbitrators.length > 0
+        ? envArbitrators
+        : Array.isArray(recordArbitrators)
+          ? recordArbitrators
+          : undefined,
+    disputeTimeoutSeconds: record?.config?.escrow?.dispute_timeout_seconds,
+    disputeThreshold: record?.config?.dispute?.threshold,
+    escrowAdmin: record?.config?.escrow?.admin ?? record?.admin,
+    disputeAdmin: record?.config?.dispute?.admin ?? record?.admin,
+    reputationAdmin: record?.config?.reputation?.admin ?? record?.admin,
+    disputeBond: record?.config?.escrow?.dispute_bond,
+    maxActiveDisputes: record?.config?.escrow?.max_active_disputes,
+    escrowPaused: record?.config?.escrow?.paused,
+    disputePaused: record?.config?.dispute?.paused,
+    disputePanelVersion: record?.config?.dispute?.panel_version,
+    assets,
+  };
 }
 
 export interface ConfigDriftMismatch {
-  field:
-    | "escrow_dispute_contract"
-    | "dispute_arbitrators"
-    | "dispute_timeout_seconds"
-    | "dispute_threshold";
+  field: string;
   expected: string;
   actual: string;
 }
@@ -254,11 +400,22 @@ export function compareContractConfigurationSync(
   expected: ExpectedContractSettings,
   onChain: OnChainContractSettings,
 ): ContractConfigSyncStatus {
-  if (!expected.escrowContractId && !expected.disputeContractId) {
+  if (
+    !expected.escrowContractId &&
+    !expected.disputeContractId &&
+    !expected.reputationContractId &&
+    !(expected.assets && expected.assets.length > 0)
+  ) {
     return { status: "unconfigured" };
   }
 
   const mismatches: ConfigDriftMismatch[] = [];
+  const check = (field: string, expectedValue: string | undefined, actualValue: string | undefined) => {
+    if (expectedValue === undefined || actualValue === undefined) return;
+    if (expectedValue !== actualValue) {
+      mismatches.push({ field, expected: expectedValue, actual: actualValue });
+    }
+  };
 
   // 1. Escrow's dispute_contract pointer
   if (
@@ -319,6 +476,75 @@ export function compareContractConfigurationSync(
     });
   }
 
+  // 5. Remaining admin/configuration state and token metadata (issue #549).
+  check("escrow_admin", expected.escrowAdmin, onChain.escrowAdmin);
+  check("dispute_admin", expected.disputeAdmin, onChain.disputeAdmin);
+  check("reputation_admin", expected.reputationAdmin, onChain.reputationAdmin);
+  check(
+    "reputation_escrow_contract",
+    expected.reputationEscrowContractId,
+    onChain.reputationEscrowContract,
+  );
+
+  if (expected.disputeBond !== undefined && onChain.escrowDisputeBond !== undefined) {
+    check(
+      "escrow_dispute_bond",
+      String(BigInt(expected.disputeBond)),
+      String(BigInt(onChain.escrowDisputeBond)),
+    );
+  }
+  if (
+    expected.maxActiveDisputes !== undefined &&
+    onChain.escrowMaxActiveDisputes !== undefined
+  ) {
+    check(
+      "escrow_max_active_disputes",
+      String(expected.maxActiveDisputes),
+      String(onChain.escrowMaxActiveDisputes),
+    );
+  }
+  if (expected.escrowPaused !== undefined && onChain.escrowPaused !== undefined) {
+    check("escrow_paused", String(expected.escrowPaused), String(onChain.escrowPaused));
+  }
+  if (expected.disputePaused !== undefined && onChain.disputePaused !== undefined) {
+    check("dispute_paused", String(expected.disputePaused), String(onChain.disputePaused));
+  }
+  if (
+    expected.disputePanelVersion !== undefined &&
+    onChain.disputePanelVersion !== undefined
+  ) {
+    check(
+      "dispute_panel_version",
+      String(expected.disputePanelVersion),
+      String(onChain.disputePanelVersion),
+    );
+  }
+
+  for (const asset of expected.assets ?? []) {
+    const actual = onChain.assetMetadata?.[asset.symbol];
+    if (!actual) continue;
+    if (actual.symbol !== undefined) {
+      const expectedSymbol = asset.expectedSymbol ?? asset.symbol;
+      const accepted =
+        actual.symbol === expectedSymbol ||
+        (asset.symbol === "XLM" && (actual.symbol === "native" || actual.symbol === "XLM"));
+      if (!accepted) {
+        mismatches.push({
+          field: `asset_${asset.symbol}_symbol`,
+          expected: expectedSymbol,
+          actual: actual.symbol,
+        });
+      }
+    }
+    if (actual.decimals !== undefined && actual.decimals !== asset.decimals) {
+      mismatches.push({
+        field: `asset_${asset.symbol}_decimals`,
+        expected: String(asset.decimals),
+        actual: String(actual.decimals),
+      });
+    }
+  }
+
   if (mismatches.length === 0) {
     return { status: "synced" };
   }
@@ -346,9 +572,20 @@ export function describeContractDrift(result: ContractConfigSyncStatus): string 
 export interface VerifyContractSyncOptions {
   escrowContractId?: string;
   disputeContractId?: string;
+  reputationContractId?: string;
+  reputationEscrowContractId?: string;
   arbitratorAddresses?: string | string[];
   disputeTimeoutSeconds?: number | bigint;
   disputeThreshold?: number;
+  escrowAdmin?: string;
+  disputeAdmin?: string;
+  reputationAdmin?: string;
+  disputeBond?: number | bigint | string;
+  maxActiveDisputes?: number;
+  escrowPaused?: boolean;
+  disputePaused?: boolean;
+  disputePanelVersion?: number;
+  assets?: ExpectedAssetMetadata[];
   sorobanServer?: SorobanRpc.Server;
   log?: (message: string) => void;
   readView?: (contractId: string, method: string) => Promise<unknown>;
@@ -364,6 +601,8 @@ export async function verifyContractConfigurationSync(
 ): Promise<ContractConfigSyncStatus> {
   const escrowContractId = options.escrowContractId ?? process.env.ESCROW_CONTRACT_ID ?? "";
   const disputeContractId = options.disputeContractId ?? process.env.DISPUTE_CONTRACT_ID ?? "";
+  const reputationContractId =
+    options.reputationContractId ?? process.env.REPUTATION_CONTRACT_ID ?? "";
   const arbitratorAddresses =
     Array.isArray(options.arbitratorAddresses)
       ? options.arbitratorAddresses
@@ -373,7 +612,12 @@ export async function verifyContractConfigurationSync(
           .filter(Boolean);
   const log = options.log ?? console.warn;
 
-  if (!escrowContractId && !disputeContractId) {
+  if (
+    !escrowContractId &&
+    !disputeContractId &&
+    !reputationContractId &&
+    !(options.assets && options.assets.length > 0)
+  ) {
     return { status: "unconfigured" };
   }
 
@@ -402,6 +646,13 @@ export async function verifyContractConfigurationSync(
     });
 
   const onChain: OnChainContractSettings = {};
+  const readOptional = async (contractId: string, method: string): Promise<unknown> => {
+    try {
+      return await reader(contractId, method);
+    } catch {
+      return undefined;
+    }
+  };
 
   try {
     if (escrowContractId) {
@@ -409,15 +660,19 @@ export async function verifyContractConfigurationSync(
       if (disputeContract !== undefined) {
         onChain.escrowDisputeContract = String(disputeContract);
       }
-      try {
-        const timeout = await reader(escrowContractId, "dispute_timeout_seconds");
-        if (timeout !== undefined) {
-          onChain.escrowDisputeTimeoutSeconds =
-            typeof timeout === "bigint" ? timeout : Number(timeout);
-        }
-      } catch {
-        // Optional parameter
+      const timeout = await readOptional(escrowContractId, "dispute_timeout_seconds");
+      if (timeout !== undefined) {
+        onChain.escrowDisputeTimeoutSeconds =
+          typeof timeout === "bigint" ? timeout : Number(timeout);
       }
+      const bond = await readOptional(escrowContractId, "dispute_bond");
+      if (bond !== undefined) onChain.escrowDisputeBond = String(bond);
+      const maxActive = await readOptional(escrowContractId, "max_active_disputes");
+      if (maxActive !== undefined) onChain.escrowMaxActiveDisputes = Number(maxActive);
+      const escrowPaused = await readOptional(escrowContractId, "is_paused");
+      if (escrowPaused !== undefined) onChain.escrowPaused = Boolean(escrowPaused);
+      const escrowAdmin = await readOptional(escrowContractId, "get_admin");
+      if (escrowAdmin !== undefined) onChain.escrowAdmin = String(escrowAdmin);
     }
 
     if (disputeContractId) {
@@ -425,13 +680,35 @@ export async function verifyContractConfigurationSync(
       if (Array.isArray(arbitrators)) {
         onChain.disputeArbitrators = arbitrators.map((a) => String(a));
       }
-      try {
-        const threshold = await reader(disputeContractId, "threshold");
-        if (threshold !== undefined) {
-          onChain.disputeThreshold = Number(threshold);
-        }
-      } catch {
-        // Optional parameter
+      const threshold = await readOptional(disputeContractId, "threshold");
+      if (threshold !== undefined) onChain.disputeThreshold = Number(threshold);
+      const panelVersion = await readOptional(disputeContractId, "panel_version");
+      if (panelVersion !== undefined) onChain.disputePanelVersion = Number(panelVersion);
+      const disputePaused = await readOptional(disputeContractId, "is_paused");
+      if (disputePaused !== undefined) onChain.disputePaused = Boolean(disputePaused);
+      const disputeAdmin = await readOptional(disputeContractId, "get_admin");
+      if (disputeAdmin !== undefined) onChain.disputeAdmin = String(disputeAdmin);
+    }
+
+    if (reputationContractId) {
+      const reputationAdmin = await readOptional(reputationContractId, "get_admin");
+      if (reputationAdmin !== undefined) onChain.reputationAdmin = String(reputationAdmin);
+      const reputationEscrow = await readOptional(reputationContractId, "escrow_contract");
+      if (reputationEscrow !== undefined) {
+        onChain.reputationEscrowContract = String(reputationEscrow);
+      }
+    }
+
+    if (options.assets && options.assets.length > 0) {
+      onChain.assetMetadata = {};
+      for (const asset of options.assets) {
+        if (!asset.contractId) continue;
+        const symbol = await reader(asset.contractId, "symbol");
+        const decimals = await reader(asset.contractId, "decimals");
+        onChain.assetMetadata[asset.symbol] = {
+          symbol: symbol !== undefined ? String(symbol) : undefined,
+          decimals: decimals !== undefined ? Number(decimals) : undefined,
+        };
       }
     }
   } catch (err) {
@@ -444,9 +721,20 @@ export async function verifyContractConfigurationSync(
     {
       escrowContractId,
       disputeContractId,
+      reputationContractId,
+      reputationEscrowContractId: options.reputationEscrowContractId ?? escrowContractId,
       arbitratorAddresses,
       disputeTimeoutSeconds: options.disputeTimeoutSeconds,
       disputeThreshold: options.disputeThreshold,
+      escrowAdmin: options.escrowAdmin,
+      disputeAdmin: options.disputeAdmin,
+      reputationAdmin: options.reputationAdmin,
+      disputeBond: options.disputeBond,
+      maxActiveDisputes: options.maxActiveDisputes,
+      escrowPaused: options.escrowPaused,
+      disputePaused: options.disputePaused,
+      disputePanelVersion: options.disputePanelVersion,
+      assets: options.assets,
     },
     onChain,
   );

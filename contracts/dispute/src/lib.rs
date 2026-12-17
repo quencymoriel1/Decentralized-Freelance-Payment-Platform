@@ -724,6 +724,14 @@ impl DisputeContract {
             .unwrap_or(0))
     }
 
+    /// Read the configured admin address (view).
+    pub fn get_admin(env: Env) -> Result<Address, DisputeError> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(DisputeError::NotInitialized)
+    }
+
     // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------

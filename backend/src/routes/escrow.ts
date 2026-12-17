@@ -34,6 +34,7 @@ import {
   buildReleasePartialArgs,
 } from "../lib/scval";
 import { formatAmount, getAsset, sumAmounts, toBaseUnits, UnknownAssetError } from "../lib/assets";
+import { parseDecimalToBaseUnits } from "../lib/decimal";
 import { buildEscrowReceipt } from "../lib/receipt";
 import { sendCachedJson } from "../lib/cache";
 import { buildTx } from "../lib/soroban";
@@ -75,6 +76,22 @@ function assetForJob(assetSymbol: string) {
     if (err instanceof UnknownAssetError) throw new AppError(400, err.message);
     throw err;
   }
+}
+
+/**
+ * Resolve a job's asset and require a configured SAC contract for it. Jobs are
+ * rejected at creation when the asset has no contract, but an older row could
+ * still reference an asset that was later unconfigured.
+ */
+function configuredAssetForJob(assetSymbol: string) {
+  const asset = assetForJob(assetSymbol);
+  if (!config[asset.configKey]) {
+    throw new AppError(
+      400,
+      `No contract configured for asset ${asset.symbol} (${asset.configKey} is empty). Configure the ${asset.symbol} SAC contract or choose a configured asset.`,
+    );
+  }
+  return asset;
 }
 
 /**
@@ -120,11 +137,8 @@ escrowRouter.post("/build/create", requireAuth, validate(buildCreateSchema), asy
     if (job.client.stellarAddress !== res.locals.stellarAddress) throw new AppError(403, "Forbidden");
 
     // Pay in the asset the job is configured for, validated against the registry.
-    const asset = assetForJob(job.asset);
+    const asset = configuredAssetForJob(job.asset);
     const tokenContractId = config[asset.configKey];
-    if (!tokenContractId) {
-      throw new AppError(400, `No contract configured for asset ${asset.symbol}`);
-    }
 
     const contract = new Contract(config.ESCROW_CONTRACT_ID);
     const args = buildCreateArgs({
@@ -151,12 +165,33 @@ escrowRouter.post("/build/create", requireAuth, validate(buildCreateSchema), asy
   }
 });
 
-/** A milestone being edited, in whole units (the UI's unit), deadline optional. */
+/**
+ * A milestone being edited, in whole units (the UI's unit), deadline optional.
+ *
+ * `amount` is a decimal string (or a base-unit integer string) so monetary
+ * values never pass through lossy JS floating-point parsing. Precision and
+ * bounds are validated against the job's asset decimals at request time.
+ */
 export const editableMilestoneSchema = z.object({
   description: z.string().max(200).optional(),
-  amount: z.number().positive(),
+  amount: z.union([
+    z.string().regex(/^\d+(\.\d+)?$/, "Amount must be a non-negative decimal string"),
+    z.string().regex(/^\d+$/, "Amount must be a non-negative integer string"),
+  ]),
   deadline: z.string().datetime().optional(),
 });
+
+/** Parse a milestone amount string into exact base units for the given asset. */
+function parseMilestoneAmount(amount: string, decimals: number): bigint {
+  try {
+    const base = parseDecimalToBaseUnits(amount, decimals);
+    if (base <= 0n) throw new AppError(400, "Milestone amount must be positive");
+    return base;
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    throw new AppError(400, (err as Error).message || "Invalid milestone amount");
+  }
+}
 
 // POST /api/escrow/build/update-milestones
 //
@@ -186,13 +221,13 @@ escrowRouter.post(
         throw new AppError(400, "Cannot delete or update milestones with attached deliverables");
       }
 
-      const asset = assetForJob(job.asset);
+      const asset = configuredAssetForJob(job.asset);
 
       const contract = new Contract(config.ESCROW_CONTRACT_ID);
       const args = buildUpdateMilestonesArgs({
         escrowId: BigInt(escrowId),
         milestones: milestones.map((m) => ({
-          amount: toBaseUnits(m.amount, asset.decimals),
+          amount: parseMilestoneAmount(m.amount, asset.decimals),
           deadline: BigInt(m.deadline ? Math.floor(new Date(m.deadline).getTime() / 1000) : 0),
         })),
       });
@@ -213,7 +248,7 @@ escrowRouter.post(
 export const milestoneBatchOperationSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("add"),
-    amount: z.number().positive(),
+    amount: z.string().regex(/^\d+(\.\d+)?$/, "Amount must be a non-negative decimal string"),
     description: z.string().max(200).optional(),
     deadline: z.string().datetime().optional(),
     index: z.number().int().min(0).optional(),
@@ -221,7 +256,7 @@ export const milestoneBatchOperationSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("update"),
     index: z.number().int().min(0),
-    amount: z.number().positive().optional(),
+    amount: z.string().regex(/^\d+(\.\d+)?$/, "Amount must be a non-negative decimal string").optional(),
     description: z.string().max(200).optional(),
     deadline: z.string().datetime().optional(),
   }),
@@ -253,11 +288,12 @@ escrowRouter.post(
         throw new AppError(400, "Cannot delete or update milestones with attached deliverables");
       }
 
-      // Start with the job's current milestone state ordered by index
+      // Start with the job's current milestone state ordered by index.
+      // Amounts stay as exact decimal strings — never Number().
       const working = [...job.milestones]
         .sort((a, b) => a.index - b.index)
         .map((m) => ({
-          amount: Number(m.amount),
+          amount: m.amount.toString(),
           description: m.description ?? undefined,
           deadline: m.deadline ? m.deadline.toISOString() : undefined,
         }));
@@ -297,16 +333,20 @@ escrowRouter.post(
       if (working.length < 1 || working.length > 20) {
         throw new AppError(400, "Milestone count must be between 1 and 20");
       }
-      if (working.some((m) => !m.amount || m.amount <= 0)) {
+      const asset = assetForJob(job.asset);
+      const parsedWorking = working.map((m) => ({
+        ...m,
+        baseAmount: parseMilestoneAmount(m.amount, asset.decimals),
+      }));
+      if (parsedWorking.some((m) => m.baseAmount <= 0n)) {
         throw new AppError(400, "All milestone amounts must be positive");
       }
 
-      const asset = assetForJob(job.asset);
       const contract = new Contract(config.ESCROW_CONTRACT_ID);
       const args = buildUpdateMilestonesArgs({
         escrowId: BigInt(escrowId),
-        milestones: working.map((m) => ({
-          amount: toBaseUnits(m.amount, asset.decimals),
+        milestones: parsedWorking.map((m) => ({
+          amount: m.baseAmount,
           deadline: BigInt(m.deadline ? Math.floor(new Date(m.deadline).getTime() / 1000) : 0),
         })),
       });
@@ -334,7 +374,61 @@ escrowRouter.post(
 // still cannot leave a stale total behind.
 export const recordMilestonesSchema = z.object({
   milestones: z.array(editableMilestoneSchema).min(1),
+  /**
+   * The signed `update_milestones` transaction hash. Required so the DB is
+   * never rewritten optimistically before the chain has accepted the edit.
+   */
+  txHash: z.string().min(1, "txHash is required"),
 });
+
+/**
+ * Verify that the given transaction hash actually executed a successful
+ * `update_milestones` call for this escrow on-chain. Returns the confirmed
+ * milestone count/total if the chain agrees, otherwise throws a 4xx.
+ */
+async function verifyUpdateMilestonesTx(
+  txHash: string,
+  escrowId: bigint,
+  expectedCount: number,
+  expectedTotalBase: bigint,
+): Promise<void> {
+  const { server } = await import("../lib/soroban");
+  let tx: Awaited<ReturnType<typeof server.getTransaction>>;
+  try {
+    tx = await server.getTransaction(txHash);
+  } catch {
+    throw new AppError(400, "Unable to look up transaction hash on-chain");
+  }
+  if (!tx || tx.status === "NOT_FOUND") {
+    throw new AppError(409, "Transaction not yet confirmed on-chain; retry once confirmed");
+  }
+  if (tx.status !== "SUCCESS") {
+    throw new AppError(400, "Transaction did not succeed on-chain");
+  }
+
+  // Prefer the indexed event when available: it carries the escrow id, count
+  // and total_amount emitted by `update_milestones`.
+  const event = await prisma.chainEvent.findFirst({
+    where: { txHash, escrowId },
+    orderBy: { createdAt: "desc" },
+  });
+  if (event) {
+    const payload = (event as unknown as { payload?: Record<string, unknown> }).payload ?? {};
+    const eventCount = payload.count !== undefined ? Number(payload.count) : undefined;
+    const eventTotal = payload.total_amount !== undefined ? BigInt(String(payload.total_amount)) : undefined;
+    if (eventCount !== undefined && eventCount !== expectedCount) {
+      throw new AppError(409, "On-chain milestone count does not match submitted edit");
+    }
+    if (eventTotal !== undefined && eventTotal !== expectedTotalBase) {
+      throw new AppError(409, "On-chain milestone total does not match submitted edit");
+    }
+    return;
+  }
+
+  // No indexed event yet — the tx is confirmed but the indexer has not caught
+  // up. Treat as pending so the client can retry idempotently.
+  throw new AppError(409, "Transaction confirmed but milestone event not yet indexed; retry shortly");
+}
 
 escrowRouter.put(
   "/:escrowId/milestones",
@@ -346,7 +440,7 @@ escrowRouter.put(
       if (!/^\d+$/.test(escrowIdText)) throw new AppError(400, "Invalid escrow id");
 
       const escrowId = BigInt(escrowIdText);
-      const { milestones } = req.body as z.infer<typeof recordMilestonesSchema>;
+      const { milestones, txHash } = req.body as z.infer<typeof recordMilestonesSchema>;
       const job = await loadEditableJob(escrowId, res.locals.stellarAddress);
 
       // Check if any existing milestones have attached deliverables (issue #270).
@@ -368,12 +462,44 @@ escrowRouter.put(
 
       const asset = assetForJob(job.asset); // reject an asset the registry does not know
 
-      // Sum in base units (see POST /api/jobs): a float total would store
-      // 0.1 + 0.2 = 0.30000000000000004 in the DECIMAL(65,30) column.
-      const totalAmount = formatAmount(
-        sumAmounts(milestones.map((m) => m.amount), asset.decimals),
-        asset.decimals,
-      );
+      // Parse every amount strictly into base units before any DB write.
+      const parsed = milestones.map((m) => ({
+        ...m,
+        baseAmount: parseMilestoneAmount(m.amount, asset.decimals),
+      }));
+      const totalBase = parsed.reduce((acc, m) => acc + m.baseAmount, 0n);
+      const totalAmount = formatAmount(totalBase, asset.decimals);
+
+      // Idempotency: if this exact txHash was already applied for this job, return
+      // the current state without rewriting rows again.
+      const existingIntent = await prisma.milestoneUpdateIntent
+        ?.findUnique({ where: { txHash } })
+        .catch(() => null);
+      if (existingIntent && existingIntent.status === "CONFIRMED") {
+        const current = await prisma.job.findUnique({
+          where: { id: job.id },
+          include: { milestones: { orderBy: { index: "asc" } } },
+        });
+        res.json({ ...current, status: "CONFIRMED", txHash });
+        return;
+      }
+
+      // Verify on-chain confirmation before touching the DB.
+      await verifyUpdateMilestonesTx(txHash, escrowId, parsed.length, totalBase);
+
+      // Record/refresh the pending intent (unique on txHash prevents races).
+      if (prisma.milestoneUpdateIntent) {
+        await prisma.milestoneUpdateIntent.upsert({
+          where: { txHash },
+          create: {
+            txHash,
+            jobId: job.id,
+            status: "PENDING",
+            payload: JSON.stringify(parsed.map((m) => ({ ...m, baseAmount: m.baseAmount.toString() }))),
+          },
+          update: { status: "PENDING" },
+        });
+      }
 
       // The edit replaces the breakdown, so the mirror has to replace its rows
       // too — executed under RepeatableRead isolation with retry (issue #276).
@@ -389,30 +515,45 @@ escrowRouter.put(
 
         return runTransaction(
           async (tx) => {
+            // Preserve deliverable links: refuse if any milestone has deliverables
+            // (re-checked inside the transaction to close the race window).
+            if (typeof (tx as unknown as { deliverable?: { count: (args: unknown) => Promise<number> } }).deliverable?.count === "function") {
+              const count = await (tx as unknown as { deliverable: { count: (args: unknown) => Promise<number> } }).deliverable.count({
+                where: { milestone: { jobId: job.id } },
+              });
+              if (count > 0) {
+                throw new AppError(400, "Cannot delete or update milestones with attached deliverables");
+              }
+            }
+
             await tx.milestone.deleteMany({ where: { jobId: job.id } });
             await tx.milestone.createMany({
-              data: milestones.map((m, i) => ({
+              data: parsed.map((m, i) => ({
                 jobId: job.id,
                 index: i,
-                amount: formatAmount(
-                  toBaseUnits(m.amount, asset.decimals),
-                  asset.decimals,
-                ),
+                amount: formatAmount(m.baseAmount, asset.decimals),
                 description: m.description ?? `Milestone ${i + 1}`,
                 deadline: m.deadline ? new Date(m.deadline) : null,
               })),
             });
-            return tx.job.update({
+            const result = await tx.job.update({
               where: { id: job.id },
               data: { totalAmount },
               include: { milestones: { orderBy: { index: "asc" } } },
             });
+            if (prisma.milestoneUpdateIntent) {
+              await prisma.milestoneUpdateIntent.update({
+                where: { txHash },
+                data: { status: "CONFIRMED" },
+              });
+            }
+            return result;
           },
           { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
         );
       });
 
-      res.json(updated);
+      res.json({ ...updated, status: "CONFIRMED", txHash });
     } catch (err) {
       next(err);
     }
@@ -522,7 +663,7 @@ escrowRouter.post("/build/release", requireAuth, validate(releaseSchema), async 
 export const releasePartialSchema = z.object({
   escrowId: escrowIdSchema,
   milestoneIndex: z.number().int().min(0),
-  amount: z.number().positive(),
+  amount: z.string().regex(/^\d+(\.\d+)?$/, "Amount must be a non-negative decimal string"),
 });
 
 escrowRouter.post(
@@ -545,7 +686,12 @@ escrowRouter.post(
       }
 
       const asset = assetForJob(job.asset);
-      const baseAmount = toBaseUnits(amount, asset.decimals);
+      let baseAmount: bigint;
+      try {
+        baseAmount = parseDecimalToBaseUnits(amount, asset.decimals);
+      } catch (err) {
+        throw new AppError(400, (err as Error).message || "Invalid amount");
+      }
       if (baseAmount <= 0n) {
         throw new AppError(400, "Amount is too small for the asset precision");
       }

@@ -73,6 +73,7 @@ model Job {
   /// here, and a job paying a SAC stores that SAC's units.
   totalAmount Decimal     @db.Decimal(36, 18)
   milestones  Milestone[]
+  milestoneUpdates MilestoneUpdate[]
   disputes    Dispute[]
   ratings     Rating[]
   savedBy     SavedJob[]
@@ -82,6 +83,8 @@ model Job {
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
   expiresAt DateTime?
+  /// Set by the soft-archive worker; archived jobs remain readable/restorable (#553).
+  archivedAt DateTime?
 
   // GET /api/jobs: `WHERE status = ? ORDER BY createdAt DESC LIMIT/OFFSET`.
   // A composite index serves filter + ordering in one range scan (issue #92).
@@ -94,6 +97,7 @@ model Job {
   // which GIN serves and a btree on an array column would not.
   @@index([tags(ops: ArrayOps)], type: Gin)
   @@index([isVerified])
+  @@index([archivedAt])
 }
 
 enum JobStatus {
@@ -137,17 +141,65 @@ model Milestone {
   /// resolution settled the milestone (issue #502). Preserved separately so
   /// resolution does not erase the partial-release history.
   preResolutionReleasedAmount Decimal?        @db.Decimal(36, 18)
+  /// Amount refunded to the client when the escrow was terminally refunded
+  /// (expiry or dispute-timeout reclaim), in the same human units as `amount`
+  /// (#485). Non-zero only for milestones that still had funds outstanding at
+  /// the time of the refund; distinguishes refunded from paid.
+  refundedAmount              Decimal         @default(0) @db.Decimal(36, 18)
+  /// When the milestone's outstanding funds were refunded to the client (#485).
+  refundedAt                  DateTime?
   /// Event ids already applied to this milestone, making release replay
   /// idempotent even when the caller does not provide event metadata (#502).
   releaseEventIds             String[]        @default([])
 
   deliverables Deliverable[]
   releases     MilestoneRelease[]
+  /// Pending on-chain milestone updates targeting this milestone (#497).
+  pendingUpdates MilestoneUpdate[]
 
   // Every `include: { milestones: true }` (job list/detail, escrow routes,
   // indexer milestone-release handling) joins on jobId.
   @@unique([jobId, index])
   @@index([jobId])
+}
+
+/// A pending on-chain `update_milestones` intent (#497). DB milestone rows are
+/// never rewritten optimistically: the intent is recorded first, and the
+/// milestone values are only activated once the transaction is confirmed
+/// on-chain (by tx hash / event / state verification).
+model MilestoneUpdate {
+  id                String                @id @default(cuid())
+  jobId             String
+  job               Job                   @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  /// Optional link to the milestone being updated (null for full-set updates).
+  milestoneId       String?
+  milestone         Milestone?            @relation(fields: [milestoneId], references: [id], onDelete: SetNull)
+  /// Client-supplied signed transaction hash; unique so retries are idempotent.
+  txHash            String?               @unique
+  /// Client-supplied idempotency/intent key; unique so retries are idempotent.
+  intentId          String?               @unique
+  /// Requested milestone payload (amounts as base-unit strings, deadlines ISO).
+  payload           Json
+  status            MilestoneUpdateStatus @default(PENDING)
+  failureReason     String?
+  /// On-chain provenance recorded at confirmation time.
+  confirmedLedger   Int?
+  confirmedTxHash   String?
+  confirmedEventId  String?
+  requestedByAddress String?
+  createdAt         DateTime              @default(now())
+  updatedAt         DateTime              @updatedAt
+  confirmedAt       DateTime?
+
+  @@index([jobId, status])
+  @@index([milestoneId])
+}
+
+enum MilestoneUpdateStatus {
+  PENDING
+  CONFIRMED
+  FAILED
+  REJECTED
 }
 
 /// One `milestone_released` / `milestone_reclaimed` application, keyed by the
@@ -170,6 +222,9 @@ model MilestoneRelease {
 enum MilestoneStatus {
   PENDING
   RELEASED
+  /// Outstanding funds were returned to the client by a terminal escrow
+  /// refund (expiry or dispute-timeout reclaim) rather than paid out (#485).
+  REFUNDED
 }
 
 // ---------------------------------------------------------------------------
@@ -313,17 +368,20 @@ enum DisputeStatus {
 /// One indexed arbitrator approval vote, unique per (dispute, panel version,
 /// arbitrator) exactly like the contract's Proposal key (#501).
 model DisputeApproval {
-  id                String   @id @default(cuid())
-  disputeId         String
-  dispute           Dispute  @relation(fields: [disputeId], references: [id], onDelete: Cascade)
-  eventId           String?  @unique
-  arbitratorAddress String
-  panelVersion      Int      @default(0)
-  ledger            Int?
-  txHash            String?
-  createdAt         DateTime @default(now())
+  id              String   @id @default(cuid())
+  disputeId       String
+  dispute         Dispute  @relation(fields: [disputeId], references: [id], onDelete: Cascade)
+  eventId         String?  @unique
+  arbitrator      String
+  panelVersion    Int      @default(0)
+  clientShare     Decimal  @default(0) @db.Decimal(36, 18)
+  freelancerShare Decimal  @default(0) @db.Decimal(36, 18)
+  ledger          BigInt?
+  txHash          String?
+  approvedAt      DateTime @default(now())
+  createdAt       DateTime @default(now())
 
-  @@unique([disputeId, panelVersion, arbitratorAddress])
+  @@unique([disputeId, panelVersion, arbitrator])
   @@index([disputeId])
 }
 
@@ -346,33 +404,6 @@ model DisputeEvidence {
   // Reads are "this dispute's evidence, oldest first", cursor-paginated on
   // (createdAt, id).
   @@index([disputeId, createdAt, id])
-}
-
-// ---------------------------------------------------------------------------
-// DisputeApproval — indexed arbitrator votes (#519)
-//
-// Each `approved` event emitted by the dispute contract is persisted here so
-// the API and UI can show real voting progress and an audit trail instead of
-// hardcoding counts. Unique per (dispute, panel version, arbitrator): a vote
-// changed within the same panel version updates the row, while a panel rotation
-// creates a new version and therefore fresh, independently auditable votes.
-// ---------------------------------------------------------------------------
-model DisputeApproval {
-  id              String   @id @default(cuid())
-  disputeId       String
-  dispute         Dispute  @relation(fields: [disputeId], references: [id], onDelete: Cascade)
-  panelVersion    Int
-  arbitrator      String
-  clientShare     Decimal  @db.Decimal(36, 18)
-  freelancerShare Decimal  @db.Decimal(36, 18)
-  eventId         String   @unique
-  txHash          String?
-  ledger          BigInt
-  approvedAt      DateTime
-  createdAt       DateTime @default(now())
-
-  @@unique([disputeId, panelVersion, arbitrator])
-  @@index([disputeId, panelVersion])
 }
 
 // ---------------------------------------------------------------------------
@@ -464,15 +495,23 @@ model IndexerCursor {
 }
 
 /// Durable claim that an event was applied, keyed by the stable event id, so
-/// replay across restarts is idempotent (#504).
+/// replay across restarts is idempotent (#504). The composite unique identity
+/// (contract/ledger/tx hash/event index/topic) prevents duplicate business side
+/// effects across retries and multiple indexer instances (#500).
 model IndexerProcessedEvent {
   id          String   @id
   ledger      Int
   eventName   String?
+  contractId  String?
+  txHash      String?
+  eventIndex  Int?
+  topic       String?
   processedAt DateTime @default(now())
   ownerId     String?
 
+  @@unique([contractId, ledger, txHash, eventIndex, topic])
   @@index([ledger])
+  @@index([txHash])
 }
 
 /// Per-contract, per-network leader lease for the indexer (#504).
@@ -741,16 +780,21 @@ model Deliverable {
 model WebhookSubscription {
   id        String   @id @default(cuid())
   url       String
+  /// Signing secret. Only ever returned to the owner at creation/rotation time.
   secret    String
   events    String[] @default(["*"])
   isActive  Boolean  @default(true)
-  userId    String?
-  user      User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// Owning user. Required: every subscription is scoped to an authenticated owner.
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  /// Last time the signing secret was rotated (issue #491).
+  rotatedAt DateTime?
 
   @@index([isActive])
   @@index([userId])
+  @@index([userId, isActive])
 }
 
 // ---------------------------------------------------------------------------

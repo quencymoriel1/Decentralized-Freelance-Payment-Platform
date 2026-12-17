@@ -1,9 +1,110 @@
 {
+  "schema_version": 2,
   "network": "testnet",
+  "network_passphrase": "Test SDF Network ; September 2015",
+  "rpc_url": "https://soroban-testnet.stellar.org",
+  "horizon_url": "https://horizon-testnet.stellar.org",
   "admin": "GBPLJHDI6RPLS4EEJJTM7EVEV3UNTXLFAACWA63QSTHGLWH5RO3LQ75B",
   "escrow_contract_id": "CALNRFGMUI7MLNLWO445U2BSDENF6DENURHXXFFRT6PV5GSOQX7GZGP7",
   "dispute_contract_id": "CB24TF5GPP7EA6VWK4KZWBHHSY6FWNV3DKOGSZSDK347EODGGNPN7IMF",
   "reputation_contract_id": "CA5GXR4LVH5DYGB2RZDFAM3VNJW6LQ5EKUKURSLZBJGAH7LFJAOHKSET",
-  "usdc_contract_id": "",
-  "xlm_contract_id": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+  "usdc_contract_id": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+  "xlm_contract_id": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+  "default_asset": "USDC",
+  "assets": {
+    "USDC": {
+      "contract_id": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+      "issuer": "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+      "asset_code": "USDC",
+      "symbol": "USDC",
+      "decimals": 7,
+      "kind": "canonical-testnet-sac"
+    },
+    "XLM": {
+      "contract_id": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+      "symbol": "native",
+      "decimals": 7,
+      "kind": "native-sac"
+    }
+  },
+  "config": {
+    "escrow": {
+      "admin": "GBPLJHDI6RPLS4EEJJTM7EVEV3UNTXLFAACWA63QSTHGLWH5RO3LQ75B",
+      "dispute_contract": "CB24TF5GPP7EA6VWK4KZWBHHSY6FWNV3DKOGSZSDK347EODGGNPN7IMF",
+      "dispute_timeout_seconds": 604800,
+      "dispute_bond": "0",
+      "max_active_disputes": 5,
+      "paused": false
+    },
+    "dispute": {
+      "admin": "GBPLJHDI6RPLS4EEJJTM7EVEV3UNTXLFAACWA63QSTHGLWH5RO3LQ75B",
+      "arbitrators": [
+        "GBPLJHDI6RPLS4EEJJTM7EVEV3UNTXLFAACWA63QSTHGLWH5RO3LQ75B"
+      ],
+      "threshold": 1,
+      "panel_version": 0,
+      "paused": false
+    },
+    "reputation": {
+      "admin": "GBPLJHDI6RPLS4EEJJTM7EVEV3UNTXLFAACWA63QSTHGLWH5RO3LQ75B",
+      "escrow_contract": "CALNRFGMUI7MLNLWO445U2BSDENF6DENURHXXFFRT6PV5GSOQX7GZGP7"
+    },
+    "default_asset": "USDC"
+  },
+  "deployment": {
+    "source_commit": "7c1729e27037310e790d09a8b476cad1f096f966",
+    "source_dirty": true,
+    "toolchain": {
+      "rustc": null,
+      "cargo": null,
+      "stellar_cli": null,
+      "soroban_sdk": "29.0.0"
+    },
+    "wasm": {
+      "escrow": {
+        "path": "contracts/target/wasm32v1-none/release/escrow.wasm",
+        "sha256": null
+      },
+      "dispute": {
+        "path": "contracts/target/wasm32v1-none/release/dispute.wasm",
+        "sha256": null
+      },
+      "reputation": {
+        "path": "contracts/target/wasm32v1-none/release/reputation.wasm",
+        "sha256": null
+      }
+    },
+    "transactions": {
+      "deploy": {
+        "escrow": {
+          "hash": null,
+          "ledger": null
+        },
+        "dispute": {
+          "hash": null,
+          "ledger": null
+        },
+        "reputation": {
+          "hash": null,
+          "ledger": null
+        }
+      },
+      "init": {
+        "escrow": {
+          "hash": null,
+          "ledger": null
+        },
+        "dispute": {
+          "hash": null,
+          "ledger": null
+        },
+        "reputation": {
+          "hash": null,
+          "ledger": null
+        }
+      },
+      "configure": {}
+    },
+    "evidence_status": "legacy-pre-schema2"
+  }
 }

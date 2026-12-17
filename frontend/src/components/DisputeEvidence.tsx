@@ -78,7 +78,21 @@ export default function DisputeEvidence({
     setLoadError(null);
     try {
       const token = await authenticate(publicKey, signMessage);
-      const page = await fetchDisputeEvidence(disputeId, token);
+      const raw = await fetchDisputeEvidence(disputeId, token);
+      // Tolerate the legacy bare-array response while the paginated envelope
+      // is the canonical shape.
+      const page = Array.isArray(raw)
+        ? {
+            evidence: raw,
+            pageInfo: { limit: raw.length, hasMore: false, nextCursor: null },
+            limits: limits ?? {
+              maxItems: 30,
+              maxBytesPerItem: MAX_DISPUTE_EVIDENCE_BYTES,
+              maxTotalBytes: 20 * 1024 * 1024,
+            },
+            usage: usage ?? { items: raw.length, totalBytes: 0 },
+          }
+        : raw;
       setEvidence(page.evidence);
       setNextCursor(page.pageInfo.nextCursor);
       setLimits(page.limits);
@@ -108,7 +122,19 @@ export default function DisputeEvidence({
     setLoadError(null);
     try {
       const token = await authenticate(publicKey, signMessage);
-      const page = await fetchDisputeEvidence(disputeId, token, { cursor: nextCursor });
+      const raw = await fetchDisputeEvidence(disputeId, token, { cursor: nextCursor });
+      const page = Array.isArray(raw)
+        ? {
+            evidence: raw,
+            pageInfo: { limit: raw.length, hasMore: false, nextCursor: null },
+            limits: limits ?? {
+              maxItems: 30,
+              maxBytesPerItem: MAX_DISPUTE_EVIDENCE_BYTES,
+              maxTotalBytes: 20 * 1024 * 1024,
+            },
+            usage: usage ?? { items: raw.length, totalBytes: 0 },
+          }
+        : raw;
       setEvidence((prev) => [...(prev ?? []), ...page.evidence]);
       setNextCursor(page.pageInfo.nextCursor);
       setLimits(page.limits);
@@ -263,6 +289,26 @@ export default function DisputeEvidence({
                     · <time dateTime={entry.createdAt}>{formatDate(entry.createdAt)}</time>
                   </p>
                   {entry.note && <p>{entry.note}</p>}
+                  {entry.fileName && entry.hasInlineContent && !entry.fileUrl && (
+                    <p>
+                      {contentUrls[entry.id] ? (
+                        <a href={contentUrls[entry.id]} download={entry.fileName}>
+                          {entry.fileName}
+                        </a>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handleLoadContent(entry)}
+                          disabled={contentLoading === entry.id}
+                          aria-busy={contentLoading === entry.id}
+                        >
+                          {contentLoading === entry.id
+                            ? `Loading ${entry.fileName}…`
+                            : `Load ${entry.fileName}`}
+                        </button>
+                      )}
+                    </p>
+                  )}
                   {entry.fileName && entry.fileUrl && (() => {
                     const attachment = assessEvidenceAttachment(entry);
                     const sizeNote = entry.fileSize

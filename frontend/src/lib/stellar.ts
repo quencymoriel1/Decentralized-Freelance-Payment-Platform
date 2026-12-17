@@ -28,7 +28,7 @@ import {
   scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
-import { fromBaseUnits, toBaseUnits } from "./assets";
+import { fromBaseUnits, toBaseUnits, type AssetCode } from "./assets";
 import {
   ContractReadError,
   SubmissionError,
@@ -137,19 +137,34 @@ export {
 export type { MilestoneArg as MilestoneInput } from "./sdk/types";
 
 // ---------------------------------------------------------------------------
-// Stroop conversion
+// Base-unit conversion
 //
-// On-chain amounts are integer stroops at 7 decimal places. The arithmetic —
-// including the exact rounding a float would otherwise lose — lives in
-// `lib/assets.ts`; these are the stroop-named spelling of the same functions
-// and delegate to it so the two copies cannot drift (see issue #45).
+// On-chain amounts are integer base units whose scale is defined by the asset's
+// canonical metadata (see `lib/assets.ts`). Conversion is strict: decimal
+// strings are parsed exactly, extra fractional digits are rejected rather than
+// truncated, and JS `Number` float arithmetic is never used for ScVal values.
 // ---------------------------------------------------------------------------
 
-/** Stroops per whole unit, i.e. the 7 decimals every entry in `ASSETS` uses. */
-const STROOP_DECIMALS = 7;
+/** Default asset used by the stroop-named helpers below. */
+const DEFAULT_STROOP_ASSET: AssetCode = "USDC";
 
-export const toStroops = (units: number) => toBaseUnits(units, STROOP_DECIMALS);
-export const fromStroops = (stroops: bigint) => fromBaseUnits(stroops, STROOP_DECIMALS);
+/**
+ * Convert a decimal amount (string or bigint base units) to integer base units
+ * for `asset`. Throws a descriptive error on invalid input instead of silently
+ * truncating or rounding.
+ */
+export const toStroops = (
+  units: string | bigint,
+  asset: AssetCode = DEFAULT_STROOP_ASSET,
+): bigint => toBaseUnits(units, asset);
+
+/**
+ * Convert integer base units back to a canonical decimal string for `asset`.
+ */
+export const fromStroops = (
+  baseUnits: bigint,
+  asset: AssetCode = DEFAULT_STROOP_ASSET,
+): string => fromBaseUnits(baseUnits, asset);
 
 // ---------------------------------------------------------------------------
 // Transaction pipeline

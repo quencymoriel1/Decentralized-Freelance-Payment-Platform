@@ -76,13 +76,52 @@ interface MilestoneRow {
 const MAX_MILESTONES = 20;
 
 /**
+ * Strict decimal validation for a milestone amount input. Returns an error
+ * message when the value is not a plain non-negative decimal with at most
+ * `decimals` fractional digits, or when it exceeds the contract's i128 bound.
+ * Returns null when the value is acceptable (including an empty string, which
+ * is treated as "not yet entered").
+ */
+function validateAmountInput(value: string, decimals: number): string | null {
+  const trimmed = value.trim();
+  if (trimmed === "") return null;
+  // Reject scientific notation, signs, and anything that is not a plain decimal.
+  if (!/^\d+(\.\d+)?$/.test(trimmed)) {
+    return "Enter a plain decimal amount (no signs, commas or scientific notation).";
+  }
+  const [, fraction = ""] = trimmed.split(".");
+  if (fraction.length > decimals) {
+    return `Too many decimal places — ${decimals} allowed for this asset.`;
+  }
+  let base: bigint;
+  try {
+    base = toBaseUnits(trimmed, decimals);
+  } catch {
+    return "Amount is not a valid decimal.";
+  }
+  if (base <= 0n) {
+    return "Amount must be greater than zero.";
+  }
+  // i128 upper bound used by the escrow contract.
+  const MAX_I128 = (1n << 127n) - 1n;
+  if (base > MAX_I128) {
+    return "Amount exceeds the maximum supported value.";
+  }
+  return null;
+}
+
+/**
  * Base units for one row's raw input, treating anything that is not a plain
  * decimal (empty or mid-typing like `.`) as zero so the live total never throws.
  */
 function amountToBaseUnits(value: string, decimals: number): bigint {
   const trimmed = value.trim();
   if (!/^\d*\.?\d+$/.test(trimmed)) return 0n;
-  return toBaseUnits(trimmed, decimals);
+  try {
+    return toBaseUnits(trimmed, decimals);
+  } catch {
+    return 0n;
+  }
 }
 
 export default function PostJob() {
@@ -228,6 +267,9 @@ export default function PostJob() {
     asset.decimals,
   );
 
+  const amountErrors = rows.map((r) => validateAmountInput(r.amount, asset.decimals));
+  const hasAmountError = amountErrors.some((err) => err !== null);
+
   // Live USD estimate for the whole job: sum each row's fiat value so the total
   // tracks milestone additions, edits and removals. `estimateFiat` returns null
   // for assets without a price id or a known rate, so unsupported assets simply
@@ -244,7 +286,9 @@ export default function PostJob() {
   const pricedRows = () =>
     rows.filter((row) => amountToBaseUnits(row.amount, asset.decimals) > 0n);
 
-  const canSaveTemplate = publicKey !== null && rows.some((r) => Number(r.amount) > 0);
+  const canSaveTemplate =
+    publicKey !== null &&
+    rows.some((r) => amountToBaseUnits(r.amount, asset.decimals) > 0n);
 
   /**
    * Restore a saved milestone set: the amounts and, when this build has a SAC
@@ -429,11 +473,20 @@ export default function PostJob() {
       setRecordError("Complete the pending escrow recovery before creating another job.");
       return;
     }
-    if (rows.some((r) => !(Number(r.amount) > 0))) return;
+    if (hasAmountError) {
+      setRecordError("Fix the highlighted milestone amounts before submitting.");
+      return;
+    }
+    if (rows.some((r) => amountToBaseUnits(r.amount, asset.decimals) <= 0n)) return;
     if (rows.some((r) => getDeadlineError(r.deadline) !== null)) return;
 
     setRecordError(null);
-    const expirySeconds = Math.floor(Date.now() / 1000) + Number(expiryDays) * 86400;
+    const expiryDaysNum = Number(expiryDays);
+    if (!Number.isFinite(expiryDaysNum) || expiryDaysNum <= 0) {
+      setRecordError("Enter a valid expiry in days.");
+      return;
+    }
+    const expirySeconds = Math.floor(Date.now() / 1000) + expiryDaysNum * 86400;
     const expiry = BigInt(expirySeconds);
     const expiresAt = new Date(expirySeconds * 1000).toISOString();
     const form: PendingEscrowForm = {
@@ -725,14 +778,27 @@ export default function PostJob() {
                 Amount #{i + 1}{" "}
                 <input
                   id={`milestone-amount-${i}`}
-                  type="number"
-                  min="0"
-                  step={`0.${"0".repeat(asset.decimals - 1)}1`}
+                  type="text"
+                  inputMode="decimal"
+                  autoComplete="off"
                   value={row.amount}
                   onChange={(e) => updateRow(i, e.target.value)}
                   required
                 />
               </label>
+              {amountErrors[i] && (
+                <div
+                  className="error"
+                  role="alert"
+                  style={{
+                    fontSize: "0.85rem",
+                    color: "var(--danger, #ef4444)",
+                    marginTop: "0.25rem",
+                  }}
+                >
+                  {amountErrors[i]}
+                </div>
+              )}
               <div className="muted" style={{ fontSize: "0.85rem" }}>
                 <FiatEstimate amount={row.amount} asset={asset.symbol} />
               </div>{" "}
@@ -803,7 +869,13 @@ export default function PostJob() {
         <button
           type="submit"
           className="btn-primary"
-          disabled={isPending("create") || connecting || !asset.contractId || pendingEscrow !== null}
+          disabled={
+            isPending("create") ||
+            connecting ||
+            !asset.contractId ||
+            pendingEscrow !== null ||
+            hasAmountError
+          }
           aria-busy={isPending("create")}
         >
           {isPending("create")

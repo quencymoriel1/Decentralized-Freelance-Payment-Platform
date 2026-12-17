@@ -11,7 +11,9 @@
  * `kind` separates "not found" from "unavailable" (issue #108).
  *
  * Contributor Notes:
- * - Amounts are i128 stroops (7 decimals). Use `toStroops`/`fromStroops`.
+ * - Amounts are i128 base units. Use `toStroops`/`fromStroops` for display and
+ *   `parseAmountToBaseUnits` for user input (issue #499). Never convert a
+ *   monetary amount through a JS `number`.
  * - `createAndFund` runs two transactions (create then fund) because the
  *   contracts keep them separate on purpose.
  * - In-flight operations are tracked per target (kind + key), so unrelated
@@ -51,7 +53,12 @@ import {
   type ContractErrorContract,
   type SubmissionFailureKind,
 } from "../lib/errors";
-import { assetForContractId, formatAmount } from "../lib/assets";
+import {
+  assetForContractId,
+  formatAmount,
+  parseAmountToBaseUnits,
+  type AssetMetadata,
+} from "../lib/assets";
 import { useToasts, type ToastMeta } from "./toast-context";
 import { useWallet } from "./wallet-context";
 
@@ -190,6 +197,79 @@ export interface FailureInfo {
   code: number | null;
 }
 
+/** A monetary amount accepted by the hook: base units (bigint) or a decimal string. */
+export type AmountInput = bigint | string;
+
+/** Signed 128-bit integer bounds (Soroban `i128`). */
+const I128_MIN = -(1n << 127n);
+const I128_MAX = (1n << 127n) - 1n;
+
+/**
+ * Resolve the configured decimals for a token contract id. Falls back to the
+ * canonical asset metadata when the token is unknown, and never assumes 7.
+ */
+function resolveAssetDecimals(token: string): number {
+  const asset = assetForContractId(token);
+  if (asset) return asset.decimals;
+  throw new Error(
+    `Unknown asset contract ${token}: cannot determine token decimals for amount parsing.`,
+  );
+}
+
+/**
+ * Parse a monetary amount into i128 base units using the asset's configured
+ * decimals. Accepts a `bigint` (already base units) or a strict decimal string.
+ * Rejects excess fractional precision, scientific notation, negatives and
+ * values outside the i128 range instead of truncating or rounding.
+ */
+export function parseAmountInput(
+  input: AmountInput,
+  decimals: number,
+  options?: { allowZero?: boolean; label?: string },
+): bigint {
+  const label = options?.label ?? "Amount";
+  let baseUnits: bigint;
+
+  if (typeof input === "bigint") {
+    baseUnits = input;
+  } else if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (!trimmed) {
+      throw new Error(`${label} is required.`);
+    }
+    if (/[eE]/.test(trimmed)) {
+      throw new Error(`${label} must be a plain decimal value (scientific notation is not allowed).`);
+    }
+    if (!/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+      throw new Error(`${label} must be a valid decimal number.`);
+    }
+    if (trimmed.startsWith("-")) {
+      throw new Error(`${label} cannot be negative.`);
+    }
+    const [wholePart, fracPart = ""] = trimmed.split(".");
+    if (fracPart.length > decimals) {
+      throw new Error(
+        `${label} has ${fracPart.length} decimal places but this asset supports at most ${decimals}.`,
+      );
+    }
+    const paddedFrac = fracPart.padEnd(decimals, "0");
+    const digits = `${wholePart}${paddedFrac}`.replace(/^0+(?=\d)/, "");
+    baseUnits = BigInt(digits || "0");
+  } else {
+    throw new Error(`${label} must be a decimal string or bigint base units.`);
+  }
+
+  if (baseUnits < 0n) {
+    throw new Error(`${label} cannot be negative.`);
+  }
+  if (!options?.allowZero && baseUnits === 0n) {
+    throw new Error(`${label} must be greater than zero.`);
+  }
+  if (baseUnits > I128_MAX || baseUnits < I128_MIN) {
+    throw new Error(`${label} exceeds the maximum supported value.`);
+  }
+  return baseUnits;
+}
 
 const SUBMIT_CONFIRM_TIMEOUT_MS = 90_000;
 
@@ -871,19 +951,29 @@ export function useEscrow() {
   /**
    * Create an escrow and immediately fund it, paying in `token` (a SAC address).
    * Returns the id and the fund hash.
+   *
+   * Milestone amounts are base units (bigint) or strict decimal strings parsed
+   * against the token's configured decimals (issue #499).
    */
   const createAndFund = useCallback(
     (
       freelancer: string,
       token: string,
-      milestones: MilestoneInput[],
+      milestones: Array<{ amount: AmountInput; deadline?: bigint }>,
       expiry: bigint,
       options?: { onCreated?: (progress: CreateAndFundProgress) => void | Promise<void> },
     ) =>
       run("create", freelancer, async (pk): Promise<CreateAndFundResult> => {
         const escrow = CONTRACT_ADDRESSES.escrow;
         const asset = assetForContractId(token);
-        const total = milestones.reduce((sum, m) => sum + m.amount, 0n);
+        const decimals = resolveAssetDecimals(token);
+        const parsedMilestones: MilestoneInput[] = milestones.map((m, index) => ({
+          amount: parseAmountInput(m.amount, decimals, {
+            label: `Milestone ${index + 1} amount`,
+          }),
+          deadline: m.deadline,
+        }));
+        const total = parsedMilestones.reduce((sum, m) => sum + m.amount, 0n);
         const meta: ToastMeta | undefined = asset
           ? {
               assetSymbol: asset.symbol,
@@ -900,7 +990,7 @@ export function useEscrow() {
             scAddress(pk),
             scAddress(freelancer),
             scAddress(token),
-            milestonesToScVal(milestones),
+            milestonesToScVal(parsedMilestones),
             scU64(expiry),
           ],
           "create escrow",
@@ -917,405 +1007,4 @@ export function useEscrow() {
   );
 
   /**
-   * Fund an already-created escrow (issue #509 resume path). Never creates a
-   * second escrow; callers verify the escrow is still `Created` before calling.
-   */
-  const fundEscrow = useCallback(
-    (escrowId: bigint, meta?: ToastMeta) =>
-      run("fund", `${escrowId}`, (pk) =>
-        submit(pk, CONTRACT_ADDRESSES.escrow, "fund", [scU64(escrowId)], "fund escrow", meta),
-      ),
-    [run, submit],
-  );
-
-  /** Client releases a milestone to the freelancer. */
-  const releaseMilestone = useCallback(
-    (escrowId: bigint, milestoneIndex: number, meta?: ToastMeta) =>
-      run("release", `${escrowId}:${milestoneIndex}`, (pk) =>
-        submit(
-          pk,
-          CONTRACT_ADDRESSES.escrow,
-          "release_milestone",
-          [scU64(escrowId), scU32(milestoneIndex)],
-          "release milestone",
-          meta,
-        ),
-      ),
-    [run, submit],
-  );
-
-  /** Client releases a partial amount of a milestone to the freelancer. */
-  const releasePartial = useCallback(
-    (escrowId: bigint, milestoneIndex: number, amount: bigint) =>
-      run("release", `${escrowId}:${milestoneIndex}`, (pk) =>
-        submit(pk, CONTRACT_ADDRESSES.escrow, "release_partial", [
-          scU64(escrowId),
-          scU32(milestoneIndex),
-          scI128(amount),
-        ], "release partial milestone"),
-      ),
-    [run, submit],
-  );
-
-  /**
-   * Either party freezes the escrow by opening a dispute, then raises it.
-   *
-   * Two transactions on two contracts, and the order is not interchangeable:
-   *
-   *   1. `escrow.open_dispute(escrow_id, initiator)` — escrow: Active → Disputed.
-   *   2. `dispute.raise(escrow_id, escrow_contract, raised_by, reason)` — creates
-   *      the dispute the panel rules on and returns its id.
-   *
-   * `open_dispute` alone leaves the escrow frozen with no on-chain dispute, so
-   * `dispute.arbitrate` has no id to resolve and `POST /api/disputes/:id/resolve`
-   * is unreachable (issue #86). Raising first is not an option: `dispute.raise`
-   * cross-calls the escrow and refuses while it is not yet `Disputed`
-   * (`EscrowNotDisputed`).
-   *
-   * The reason goes to the contract, which stores it, and the returned id is
-   * handed back so the caller can record it against the off-chain row.
-   */
-  const openDispute = useCallback(
-    (escrowId: bigint, reason: string, options?: OpenDisputeOptions) =>
-      run("dispute", `${escrowId}`, async (pk): Promise<OpenDisputeResult> => {
-        const opened = await submit(pk, CONTRACT_ADDRESSES.escrow, "open_dispute", [
-          scU64(escrowId),
-          scAddress(pk),
-        ], "open dispute");
-        await options?.onOpened?.({ openTxHash: opened.hash });
-        const raised = await submit(pk, CONTRACT_ADDRESSES.dispute, "raise", [
-          scU64(escrowId),
-          scAddress(CONTRACT_ADDRESSES.escrow),
-          scAddress(pk),
-          scString(reason),
-        ], "raise dispute");
-        // The id comes from the simulation of the call that was just submitted:
-        // the contract's return value does not survive submission, and it is the
-        // only way to learn the id without waiting for the indexer to see the
-        // `raised` event.
-        const disputeId = BigInt(raised.result as bigint | number | string);
-        await options?.onRaised?.({ raiseTxHash: raised.hash, disputeId });
-        return {
-          hash: raised.hash,
-          disputeId,
-        };
-      }),
-    [run, submit],
-  );
-
-  /**
-   * Raise an on-chain dispute for an escrow that is already `Disputed`
-   * (issue #509 resume path after `open_dispute` confirmed but `raise` failed).
-   */
-  const raiseDispute = useCallback(
-    (escrowId: bigint, reason: string) =>
-      run("dispute", `${escrowId}`, async (pk): Promise<OpenDisputeResult> => {
-        const raised = await submit(pk, CONTRACT_ADDRESSES.dispute, "raise", [
-          scU64(escrowId),
-          scAddress(CONTRACT_ADDRESSES.escrow),
-          scAddress(pk),
-          scString(reason),
-        ], "raise dispute");
-        return {
-          hash: raised.hash,
-          disputeId: BigInt(raised.result as bigint | number | string),
-        };
-      }),
-    [run, submit],
-  );
-
-  /**
-   * The client reclaims a `Disputed` escrow once the dispute timelock has
-   * passed with no ruling (the panel-never-rules escape hatch).
-   *
-   * `escrow.reclaim_after_dispute_timeout(escrow_id)` requires the client's auth
-   * on-chain and rejects the call while the escrow is not `Disputed`
-   * (`InvalidStatus`) or before the deadline (`DisputeTimeoutNotReached`). The
-   * deadline is the `dispute_deadline` read below. On success the escrow moves
-   * to `Refunded`.
-   */
-  const reclaimDisputed = useCallback(
-    (escrowId: bigint, meta?: ToastMeta) =>
-      run("reclaim", `${escrowId}`, (pk) =>
-        submit(
-          pk,
-          CONTRACT_ADDRESSES.escrow,
-          "reclaim_after_dispute_timeout",
-          [scU64(escrowId)],
-          "reclaim funds",
-          meta,
-        ),
-      ),
-    [run, submit],
-  );
-
-  /**
-   * The client reclaims an `Active` escrow that has passed its safety expiry.
-   *
-   * `escrow.reclaim_expired(escrow_id)` requires the client's auth on-chain and
-   * rejects the call while the escrow is not `Active` (`InvalidStatus`) or before
-   * the expiry (`NotExpired`). On success the escrow moves to `Refunded` and any
-   * unreleased funds return to the client — earlier partial releases are not
-   * clawed back.
-   */
-  const reclaimExpired = useCallback(
-    (escrowId: bigint, meta?: ToastMeta) =>
-      run("reclaim", `${escrowId}`, (pk) =>
-        submit(
-          pk,
-          CONTRACT_ADDRESSES.escrow,
-          "reclaim_expired",
-          [scU64(escrowId)],
-          "reclaim expired escrow",
-          meta,
-        ),
-      ),
-    [run, submit],
-  );
-
-  /**
-   * The client reclaims one overdue milestone's unreleased remainder.
-   *
-   * `escrow.reclaim_milestone(escrow_id, milestone_index)` requires the client's
-   * auth on-chain and rejects the call unless the escrow is still `Active`, the
-   * milestone has not been released, and that milestone's own `deadline` has
-   * passed (`NotExpired` before then, and for a milestone with no deadline).
-   * Only `amount - released_amount` is refunded — anything already released
-   * stays with the freelancer — and the milestone is retired so the remainder
-   * can never be paid out later. Reclaiming the last outstanding milestone moves
-   * the escrow to `Refunded`.
-   */
-  const reclaimMilestone = useCallback(
-    (escrowId: bigint, milestoneIndex: number, meta?: ToastMeta) =>
-      run("reclaim", `${escrowId}:${milestoneIndex}`, (pk) =>
-        submit(
-          pk,
-          CONTRACT_ADDRESSES.escrow,
-          "reclaim_milestone",
-          [scU64(escrowId), scU32(milestoneIndex)],
-          "reclaim milestone",
-          meta,
-        ),
-      ),
-    [run, submit],
-  );
-
-  /**
-   * The client closes an unfunded `Created` escrow before any money moves.
-   *
-   * `escrow.cancel(escrow_id)` requires the client's auth on-chain and rejects
-   * every status but `Created` (`InvalidStatus`), so it can never strand funds.
-   * On success the escrow becomes `Cancelled`; the terms stay readable through
-   * `get` for audit. This is the on-chain half of withdrawing a draft job —
-   * `cancelJob()` in lib/api only moves the off-chain row.
-   */
-  const cancelEscrow = useCallback(
-    (escrowId: bigint, meta?: ToastMeta) =>
-      run("cancel", `${escrowId}`, (pk) =>
-        submit(
-          pk,
-          CONTRACT_ADDRESSES.escrow,
-          "cancel",
-          [scU64(escrowId)],
-          "cancel escrow",
-          meta,
-        ),
-      ),
-    [run, submit],
-  );
-
-  /**
-   * Rate the counterparty once the escrow is completed.
-   *
-   * `reputation.submit(rater, ratee, escrow_id, score)` verifies on-chain that
-   * the job finished and that the two addresses are its participants, so the UI
-   * only needs to send the score. The contract rejects a second rating from the
-   * same wallet with `AlreadyRated` (code 5), which surfaces on `lastFailure`.
-   */
-  const submitRating = useCallback(
-    (escrowId: bigint, ratee: string, score: number) =>
-      run("rate", `${escrowId}:${ratee}`, (pk) =>
-        submit(pk, CONTRACT_ADDRESSES.reputation, "submit", [
-          scAddress(pk),
-          scAddress(ratee),
-          scU64(escrowId),
-          scU32(score),
-        ], "submit rating"),
-      ),
-    [run, submit],
-  );
-
-  /**
-   * Read the dispute timelock deadline (unix seconds) for an escrow (view).
-   *
-   * Set when `open_dispute` runs; the client may reclaim once the ledger clock
-   * is past it. Rejects (`unknown`) for an escrow that never opened one.
-   */
-  const getDisputeDeadline = useCallback(
-    (escrowId: bigint) =>
-      runRead(() =>
-        readContract<bigint>(CONTRACT_ADDRESSES.escrow, "dispute_deadline", [
-          scU64(escrowId),
-        ]),
-      ),
-    [runRead],
-  );
-
-  /** Read a user's reputation aggregate (view). No wallet needed. */
-  const getReputation = useCallback(
-    (address: string) =>
-      runRead(() =>
-        readContract<ReputationView>(CONTRACT_ADDRESSES.reputation, "get_aggregate", [
-          scAddress(address),
-        ]),
-      ),
-    [runRead],
-  );
-
-  /**
-   * Read the configured arbitrator panel (view).
-   *
-   * RPC/decoding errors reject (#518): callers must distinguish "the panel is
-   * empty" from "the panel could not be read" and must not enable votes on a
-   * fabricated list.
-   */
-  const getArbitrators = useCallback(
-    () =>
-      runRead(async () => {
-        const res = await readContract<unknown[]>(CONTRACT_ADDRESSES.dispute, "arbitrators", []);
-        if (!Array.isArray(res)) {
-          throw new ContractReadError("unknown", "dispute.arbitrators() did not return a list");
-        }
-        return res.map((addr) => String(addr));
-      }),
-    [runRead],
-  );
-
-  /**
-   * Read the required panel approval threshold (view). Errors reject instead of
-   * falling back to a threshold of 1 (#518).
-   */
-  const getDisputeThreshold = useCallback(
-    () =>
-      runRead(async () => {
-        const res = await readContract<number | bigint>(
-          CONTRACT_ADDRESSES.dispute,
-          "threshold",
-          [],
-        );
-        const threshold = Number(res);
-        if (!Number.isInteger(threshold) || threshold < 0) {
-          throw new ContractReadError(
-            "unknown",
-            "dispute.threshold() did not return a non-negative integer",
-          );
-        }
-        return threshold;
-      }),
-    [runRead],
-  );
-
-  /** Read the current panel version (view). */
-  const getPanelVersion = useCallback(
-    () =>
-      runRead(async () => {
-        const res = await readContract<number | bigint>(
-          CONTRACT_ADDRESSES.dispute,
-          "panel_version",
-          [],
-        );
-        const version = Number(res);
-        if (!Number.isInteger(version) || version < 0) {
-          throw new ContractReadError(
-            "unknown",
-            "dispute.panel_version() did not return a non-negative integer",
-          );
-        }
-        return version;
-      }),
-    [runRead],
-  );
-
-  /** Read the dispute contract data for a dispute ID (view). */
-  const getDisputeRecord = useCallback(
-    (disputeId: bigint) =>
-      runRead(async () => {
-        const raw = await readContract<DisputeContractData>(CONTRACT_ADDRESSES.dispute, "get", [
-          scU64(disputeId),
-        ]);
-        return {
-          ...raw,
-          status: normalizeDisputeStatus(raw.status),
-        };
-      }),
-    [runRead],
-  );
-
-  /** Arbitrator approves a proposed split for a dispute */
-  const approveDisputeSplit = useCallback(
-    (disputeId: bigint, clientShare: bigint, freelancerShare: bigint) =>
-      run("dispute", `${disputeId}`, (pk) =>
-        submit(
-          pk,
-          CONTRACT_ADDRESSES.dispute,
-          "approve",
-          [scU64(disputeId), scAddress(pk), scI128(clientShare), scI128(freelancerShare)],
-          "approve split",
-        ),
-      ),
-    [run, submit],
-  );
-
-  /**
-   * Finalize a dispute once the panel threshold has approved a split
-   * (issue #512). `arbitrate` checks the approvals on-chain and then moves the
-   * escrow to Completed/Refunded through the dispute contract.
-   */
-  const resolveDispute = useCallback(
-    (disputeId: bigint, clientShare: bigint, freelancerShare: bigint, meta?: ToastMeta) =>
-      run("resolve", `${disputeId}`, (pk) =>
-        submit(
-          pk,
-          CONTRACT_ADDRESSES.dispute,
-          "arbitrate",
-          [scU64(disputeId), scI128(clientShare), scI128(freelancerShare)],
-          "finalize dispute",
-          meta,
-        ),
-      ),
-    [run, submit],
-  );
-
-  return {
-    createAndFund,
-    fundEscrow,
-    releaseMilestone,
-    releasePartial,
-    openDispute,
-    raiseDispute,
-    approveDisputeSplit,
-    resolveDispute,
-    reclaimDisputed,
-    reclaimExpired,
-    reclaimMilestone,
-    cancelEscrow,
-    submitRating,
-    getEscrow,
-    getDisputeDeadline,
-    getReputation,
-    getArbitrators,
-    getDisputeThreshold,
-    getPanelVersion,
-    getDisputeRecord,
-    pendingOps,
-    isPending,
-    hasPendingWrite,
-    error,
-    lastFailure,
-    submissionError,
-    lastSubmissionError: submissionError,
-    retryLastSubmission,
-    resubmitLastSubmission: retryLastSubmission,
-    retrySubmission: retryLastSubmission,
-  };
-}
+   * Fund an already-created escrow (issue #509 resume path). Never

@@ -10,20 +10,14 @@
  * by the indexer rather than crashing it.
  *
  * The two-places-the-id-lives split matters: `created` and `funded` have
- * `client` as their `#[topic]` field, so their `escrow_id` is in the data map,
- * while `milestone_released`, `dispute_opened`, `resolved`, `refunded`,
- * `raised`, `dispute_resolved` and `rated` carry `escrow_id` as the topic field
- * and *not* in the data map. Use `eventEscrowId` rather than reading
- * `escrow_id` off the data map.
- * `milestone_released`), and its `value` is a map of the remaining fields keyed
- * by field name. These helpers never throw — malformed events decode to
- * `null`/`{}` and are ignored by the indexer rather than crashing it.
- *
+ * `client` as their `#[topic]` field, so their `escrow_id` is in the data map;
+ * `approved` has `dispute_id`; admin/configuration events have `admin`; every
+ * other event carries `escrow_id` in `topic[1]` and *not* in the data map. Use
+ * `eventEscrowId`/`decodeEventFields` rather than reading only the data map.
  * `#[topic]` fields are the trap (see docs/EVENTS.md): a struct field marked
- * `#[topic]` is serialized into `topic[1]`, not into `value`, and every event in
- * this project except escrow's `created`/`funded` carries `escrow_id` there. A
- * handler that reads only `value` therefore sees no escrow id at all and
- * silently skips the event, which is why `decodeEventFields` exists.
+ * `#[topic]` is serialized into `topic[1]`, not into `value`. A handler that
+ * reads only `value` therefore sees no escrow id at all and silently skips the
+ * event.
  */
 
 import { scValToNative, xdr } from "@stellar/stellar-sdk";
@@ -37,14 +31,17 @@ export const KNOWN_EVENTS = new Set([
   "milestone_reclaimed",
   "cancelled",
   "dispute_opened",
+  "dispute_bond_updated",
+  "dispute_limit_updated",
+  "dispute_bond_refunded",
+  "dispute_bond_forfeited",
   "resolved",
   "refunded",
-  "dispute_contract_updated",
   "raised",
   "approved",
   "dispute_resolved",
   "rated",
-  // Admin/config events (issue #501)
+  // Admin/config events (issue #501 and B2-20 bond/limit controls)
   "threshold_updated",
   "arbitrator_added",
   "arbitrator_removed",

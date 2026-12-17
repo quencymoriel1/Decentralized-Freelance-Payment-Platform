@@ -4,6 +4,7 @@ import {
   formatBaseUnitsForAsset,
   fromBaseUnits,
   getAsset,
+  MAX_I128,
   sumAmounts,
   toBaseUnits,
   UnknownAssetError,
@@ -75,6 +76,60 @@ describe("exact money arithmetic", () => {
     expect(formatAmount(20_000_000n, 7)).toBe("2");
     expect(formatAmount(0n, 7)).toBe("0");
     expect(formatAmount(123_456_789n, 7)).toBe("12.3456789");
+  });
+});
+
+describe("strict decimal parsing", () => {
+  it("parses exact base units for 0, 6, 7, 8 and 18 decimals", () => {
+    expect(toBaseUnits("42", 0)).toBe(42n);
+    expect(toBaseUnits("1.234567", 6)).toBe(1_234_567n);
+    expect(toBaseUnits("1.2345678", 7)).toBe(12_345_678n);
+    expect(toBaseUnits("1.23456789", 8)).toBe(123_456_789n);
+    expect(toBaseUnits("1.234567890123456789", 18)).toBe(1_234_567_890_123_456_789n);
+    expect(toBaseUnits("0.000000000000000001", 18)).toBe(1n);
+  });
+
+  it("handles leading and trailing zeros without losing precision", () => {
+    expect(toBaseUnits("0001.5000000", 7)).toBe(15_000_000n);
+    expect(toBaseUnits("0.0000001", 7)).toBe(1n);
+    expect(toBaseUnits("00.0000000", 7)).toBe(0n);
+    expect(toBaseUnits("1000", 7)).toBe(10_000_000_000n);
+  });
+
+  it("rejects inputs with more fractional digits than the asset supports", () => {
+    expect(() => toBaseUnits("1.23456789", 7)).toThrow(/precision|decimal/i);
+    expect(() => toBaseUnits("0.0000001", 6)).toThrow(/precision|decimal/i);
+    expect(() => toBaseUnits("1.5", 0)).toThrow(/precision|decimal/i);
+    expect(() => toBaseUnits("1.0000000000000000001", 18)).toThrow(/precision|decimal/i);
+  });
+
+  it("rejects scientific notation and malformed input", () => {
+    expect(() => toBaseUnits("1e7", 7)).toThrow();
+    expect(() => toBaseUnits("1E-7", 7)).toThrow();
+    expect(() => toBaseUnits("1.2.3", 7)).toThrow();
+    expect(() => toBaseUnits("", 7)).toThrow();
+    expect(() => toBaseUnits("abc", 7)).toThrow();
+    expect(() => toBaseUnits(".5", 7)).toThrow();
+    expect(() => toBaseUnits("1.", 7)).toThrow();
+  });
+
+  it("rejects negative amounts", () => {
+    expect(() => toBaseUnits("-1", 7)).toThrow();
+    expect(() => toBaseUnits("-0.0000001", 7)).toThrow();
+  });
+
+  it("accepts the maximum i128 boundary and rejects overflow", () => {
+    const max = MAX_I128;
+    expect(toBaseUnits(fromBaseUnits(max, 7), 7)).toBe(max);
+    expect(() => toBaseUnits(fromBaseUnits(max + 1n, 7), 7)).toThrow(/overflow|i128|range/i);
+    expect(() => toBaseUnits("999999999999999999999999999999999999999999", 7)).toThrow(
+      /overflow|i128|range/i,
+    );
+  });
+
+  it("rejects non-integer JS numbers that would lose precision", () => {
+    expect(() => toBaseUnits(0.1 + 0.2, 7)).toThrow();
+    expect(() => toBaseUnits(Number.MAX_SAFE_INTEGER + 1, 7)).toThrow();
   });
 });
 

@@ -223,6 +223,173 @@ describe("duplicate replay and retention safety (#504)", () => {
     expect(processed.size).toBe(1);
   });
 
+  it("prevents double-counting when the same release event is processed concurrently", async () => {
+    const job: any = {
+      id: "job_concurrent",
+      escrowId: 9n,
+      asset: "USDC",
+      status: "ACTIVE",
+      milestones: [
+        {
+          id: "m0",
+          index: 0,
+          status: "PENDING",
+          amount: "2",
+          releasedAmount: "0",
+          releaseEventIds: [],
+        },
+      ],
+    };
+    const processed = new Map<string, any>();
+    const notifications: any[] = [];
+    const store: any = {
+      job: {
+        findUnique: vi.fn(async ({ where }: any) => (where.escrowId === 9n ? job : null)),
+        update: vi.fn(async ({ data }: any) => Object.assign(job, data)),
+      },
+      milestone: {
+        update: vi.fn(async ({ where, data }: any) => {
+          const milestone = job.milestones.find((m: any) => m.id === where.id);
+          if (milestone) Object.assign(milestone, data);
+          return milestone;
+        }),
+      },
+      indexerProcessedEvent: {
+        findUnique: vi.fn(async ({ where }: any) => processed.get(where.id) ?? null),
+        upsert: vi.fn(async ({ create }: any) => {
+          if (processed.has(create.id)) return processed.get(create.id);
+          processed.set(create.id, create);
+          return create;
+        }),
+      },
+      notification: {
+        findUnique: vi.fn(async ({ where }: any) =>
+          notifications.find((n) => n.dedupeKey === where.dedupeKey) ?? null,
+        ),
+        create: vi.fn(async ({ data }: any) => {
+          notifications.push(data);
+          return data;
+        }),
+      },
+    };
+
+    const event: ContractEventLike = {
+      id: "evt-concurrent",
+      ledger: 77,
+      topic: [xdr.ScVal.scvSymbol("milestone_released"), nativeToScVal(9n, { type: "u64" })],
+      value: mapVal({
+        index: nativeToScVal(0, { type: "u32" }),
+        amount: nativeToScVal(1_000_000n, { type: "i128" }),
+      }),
+    };
+
+    await Promise.all([
+      dispatchEvent(event, store as IndexerStore),
+      dispatchEvent(event, store as IndexerStore),
+      dispatchEvent(event, store as IndexerStore),
+    ]);
+
+    expect(job.milestones[0].releasedAmount).toBe("0.1");
+    expect(job.milestones[0].status).toBe("PENDING");
+    expect(job.milestones[0].releaseEventIds).toEqual(["evt-concurrent"]);
+    expect(processed.size).toBe(1);
+    expect(notifications.length).toBeLessThanOrEqual(1);
+  });
+
+  it("conserves totals across partial releases and multiple milestones on replay", async () => {
+    const job: any = {
+      id: "job_partial",
+      escrowId: 11n,
+      asset: "USDC",
+      status: "ACTIVE",
+      milestones: [
+        {
+          id: "m0",
+          index: 0,
+          status: "PENDING",
+          amount: "1",
+          releasedAmount: "0",
+          releaseEventIds: [],
+        },
+        {
+          id: "m1",
+          index: 1,
+          status: "PENDING",
+          amount: "1",
+          releasedAmount: "0",
+          releaseEventIds: [],
+        },
+      ],
+    };
+    const processed = new Map<string, any>();
+    const notifications: any[] = [];
+    const store: any = {
+      job: {
+        findUnique: vi.fn(async ({ where }: any) => (where.escrowId === 11n ? job : null)),
+        update: vi.fn(async ({ data }: any) => Object.assign(job, data)),
+      },
+      milestone: {
+        update: vi.fn(async ({ where, data }: any) => {
+          const milestone = job.milestones.find((m: any) => m.id === where.id);
+          if (milestone) Object.assign(milestone, data);
+          return milestone;
+        }),
+      },
+      indexerProcessedEvent: {
+        findUnique: vi.fn(async ({ where }: any) => processed.get(where.id) ?? null),
+        upsert: vi.fn(async ({ create }: any) => {
+          if (processed.has(create.id)) return processed.get(create.id);
+          processed.set(create.id, create);
+          return create;
+        }),
+      },
+      notification: {
+        findUnique: vi.fn(async ({ where }: any) =>
+          notifications.find((n) => n.dedupeKey === where.dedupeKey) ?? null,
+        ),
+        create: vi.fn(async ({ data }: any) => {
+          notifications.push(data);
+          return data;
+        }),
+      },
+    };
+
+    const partial: ContractEventLike = {
+      id: "evt-partial",
+      ledger: 80,
+      topic: [xdr.ScVal.scvSymbol("milestone_released"), nativeToScVal(11n, { type: "u64" })],
+      value: mapVal({
+        index: nativeToScVal(0, { type: "u32" }),
+        amount: nativeToScVal(2_500_000n, { type: "i128" }),
+      }),
+    };
+    const full: ContractEventLike = {
+      id: "evt-full",
+      ledger: 81,
+      topic: [xdr.ScVal.scvSymbol("milestone_released"), nativeToScVal(11n, { type: "u64" })],
+      value: mapVal({
+        index: nativeToScVal(1, { type: "u32" }),
+        amount: nativeToScVal(10_000_000n, { type: "i128" }),
+      }),
+    };
+
+    await dispatchEvent(partial, store as IndexerStore);
+    await dispatchEvent(partial, store as IndexerStore);
+    await dispatchEvent(full, store as IndexerStore);
+    await dispatchEvent(full, store as IndexerStore);
+
+    expect(job.milestones[0].releasedAmount).toBe("0.25");
+    expect(job.milestones[0].status).toBe("PENDING");
+    expect(job.milestones[1].releasedAmount).toBe("1");
+    expect(job.milestones[1].status).toBe("RELEASED");
+    expect(processed.size).toBe(2);
+    const totalReleased = job.milestones.reduce(
+      (sum: number, m: any) => sum + Number(m.releasedAmount),
+      0,
+    );
+    expect(totalReleased).toBeCloseTo(1.25, 6);
+  });
+
   it("does not advance the cursor past a failed event but still processes later ones", async () => {
     const CONTRACT = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
     const events = [

@@ -76,10 +76,15 @@ services:
       - key: REPUTATION_CONTRACT_ID
         sync: false
 
-      # The testnet XLM SAC is stable across contract deploys, so it is safe to
-      # commit.
+      # Canonical testnet SACs are stable across contract deploys, so they are
+      # safe to commit. USDC is the default payment asset; production refuses to
+      # start if DEFAULT_ASSET has no contract.
+      - key: USDC_CONTRACT_ID
+        value: CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA
       - key: XLM_CONTRACT_ID
         value: CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+      - key: DEFAULT_ASSET
+        value: USDC
 
       # Dispute panel. It tracks the deployer/admin, so set it alongside the
       # contract ids above; empty would fail the resolve route closed.
@@ -107,18 +112,20 @@ services:
 
 # Health probes
 # -------------
-# The /health endpoint is a lightweight liveness probe that checks:
-#   - PostgreSQL connectivity (SELECT 1)
-#   - Indexer cursor has advanced beyond ledger 0
-# Returns 200 { status: "ok", db: true, indexer: true } or 503 if unhealthy.
+# /health and /ready run the same dependency checks and report:
+#   - PostgreSQL connectivity (SELECT 1) and indexer polling state (503 unhealthy
+#     if either is down or the indexer loop is not running)
+#   - Soroban RPC reachability and optional replication lag (503 degraded when
+#     RPC is unreachable or a configured replica is disconnected / past the lag
+#     threshold)
+#   - Indexer freshness (200 degraded with indexer: false when the cursor is
+#     stale) and reconciliation state (200 degraded with indexer: true)
+#   - 200 { status: "ok", db: true, indexer: true, rpc: true } when healthy
+# Always inspect the JSON body and HTTP status: 200 does not always mean ok.
 #
-# The /ready endpoint is a readiness check for platform orchestration:
-#   - Same checks as /health, intended for gating traffic.
-#   - Platforms (Render, Railway, Fly) should use this as the `readinessProbe`.
-#   - Returns 200 when fully ready, 503 when any dependency is unhealthy.
-#
-# Render's healthCheckPath is set to /health (liveness probe). For readiness,
-# use the /ready endpoint in your platform's configuration.
+# Render's healthCheckPath is set to /health. Use /ready as the platform
+# readiness probe when orchestrating multiple replicas; both run the same
+# checks.
 
 # Database Backups
 # ----------------

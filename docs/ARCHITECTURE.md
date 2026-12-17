@@ -101,9 +101,9 @@ refund that milestone's remainder without waiting for the escrow-level `expiry`.
 | `Disputed` | `Completed` | registered dispute contract only | shares are non-negative and sum exactly to the unreleased balance | marks every milestone released, pays both shares, emits `resolved` |
 | `Disputed` | `Refunded` | client | `now > dispute_deadline` | refunds the unreleased balance, emits `refunded` |
 
-`Completed` and `Refunded` are terminal. A late `resolve` after a dispute
-timeout refund fails the `status == Disputed` check, so funds cannot be paid
-out twice.
+`Completed`, `Refunded`, and `Cancelled` are terminal. A late `resolve` after
+a dispute timeout refund fails the `status == Disputed` check, so funds cannot
+be paid out twice.
 
 Authorization is checked with `Address::require_auth()` inside the contract:
 `create`, `update_milestones`, `fund`, both release functions, both reclaim
@@ -340,13 +340,23 @@ and data map), and applies it to PostgreSQL:
 | `created` | job → `CREATED` |
 | `funded` | job → `ACTIVE` |
 | `milestones_updated` | reconciles the job total |
+| `cancelled` | job → `CANCELLED` (unfunded escrow closed by client) |
 | `milestone_released` | accumulates `Milestone.releasedAmount`; flips to `RELEASED` and completes the job only when every milestone is fully paid |
+| `milestone_reclaimed` | settles that milestone in full as reclaimed/refunded; job → `REFUNDED` when nothing remains outstanding |
 | `dispute_opened` | job → `DISPUTED`; no `Dispute` row yet |
-| `raised` | creates/updates the `Dispute` row with its on-chain id |
+| `dispute_bond_refunded` / `dispute_bond_forfeited` | recorded in `ChainEvent` (bond transfers are separate from job settlement) |
+| `raised` | creates/updates the `Dispute` row with its on-chain id (event stored in `ChainEvent`) |
+| `approved` | upserts `DisputeApproval` keyed by `(dispute, panel_version, arbitrator)` and updates `approvalProgress`; no job state change |
 | `resolved` / `dispute_resolved` | job → `COMPLETED`, dispute → `RESOLVED`, every milestone released in full (`releasedAmount` = its `amount`, matching `escrow.resolve`) |
 | `refunded` | job → `REFUNDED`; closes any open dispute as `REFUNDED` |
 | `rated` | upserts the rating and the ratee's aggregate |
-| `approved` | recorded; no state change |
+
+Discovery/configuration events (`threshold_updated`, `arbitrator_added`,
+`arbitrator_removed`, `code_updated`, `dispute_contract_*`) are audited in
+`ContractConfigEvent` and mirrored into `DisputeConfigState` where applicable.
+Every recognised event is also stored in the `ChainEvent` table, which powers
+receipts and transaction history; see [`EVENTS.md`](./EVENTS.md) for the full
+catalogue and exact topic/data layout.
 
 The indexer is deliberately conservative:
 
@@ -425,7 +435,7 @@ startup when its configured ids no longer match `deployments/testnet.json`.
 - [`EVENTS.md`](./EVENTS.md) — every event, its topic and its fields
 - [`DISPUTES.md`](./DISPUTES.md) — panel flow, thresholds, timelock
 - [`REPUTATION.md`](./REPUTATION.md) — rating rules and weighting
-- [`ASSETS.md`](./ASSETS.md) — the payment-asset registry
+- [`ASSETS.md`](./ASSETS.md) — canonical testnet assets and configuration rules
 - [`TESTNET.md`](./TESTNET.md) — live ids and reproduction steps
 - [`DEPLOYMENT.md`](./DEPLOYMENT.md) — deploy checklist
 - [`../CONTRIBUTING.md`](../CONTRIBUTING.md) — setup and conventions

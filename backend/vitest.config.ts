@@ -30,6 +30,10 @@ export default defineConfig({
       DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/test",
       JWT_SECRET: "test_secret_that_is_at_least_32_chars_long!",
       SOROBAN_RPC_URL: "https://soroban-testnet.stellar.org",
+      // Canonical Stellar testnet SACs so the default payment asset (USDC) is
+      // configured in every test import of config (issue #552).
+      USDC_CONTRACT_ID: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+      XLM_CONTRACT_ID: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
     },
   },
 });

@@ -108,6 +108,8 @@ export interface EscrowReceipt {
   totals: {
     /** Amount released to the freelancer (including prior partial releases). */
     released: string;
+    /** Amount reclaimed/refunded to the client (reclaimed milestones + dispute client share). */
+    reclaimed: string;
     /** What is still held by the escrow. */
     outstanding: string;
   };
@@ -165,13 +167,21 @@ export function buildEscrowReceipt(
 ): EscrowReceipt {
   const decimals = decimalsFor(job.asset);
 
-  // Calculate released amount accounting for partial releases and dispute resolution
+  // Calculate released amount accounting for partial releases and dispute
+  // resolution. Reclaimed milestones are refunded to the client and must never
+  // be reported as freelancer released earnings.
   let releasedBase = 0n;
+  let reclaimedBase = 0n;
   for (const milestone of job.milestones) {
+    const status = String(milestone.status ?? "").toUpperCase();
+    if (status === "RECLAIMED" || status === "REFUNDED") {
+      reclaimedBase += toBaseUnits(String(milestone.amount), decimals);
+      continue;
+    }
     // Use releasedAmount if available, otherwise check status for full release
     const releasedAmountStr = milestone.releasedAmount
       ? String(milestone.releasedAmount)
-      : milestone.status === "RELEASED"
+      : status === "RELEASED"
         ? String(milestone.amount)
         : "0";
     releasedBase += toBaseUnits(releasedAmountStr, decimals);
@@ -237,8 +247,9 @@ export function buildEscrowReceipt(
       }
 
       // What the freelancer actually received: prior partial releases + the
-      // resolution's freelancer share.
+      // resolution's freelancer share. The client share is reclaimed/refunded.
       releasedBase = priorBase + freelancerBaseExact;
+      reclaimedBase += clientBaseExact;
       const distributedTotal = priorBase + clientBaseExact + freelancerBaseExact;
       outstandingBase = totalBase > distributedTotal ? totalBase - distributedTotal : 0n;
 
@@ -309,6 +320,7 @@ export function buildEscrowReceipt(
       })),
     totals: {
       released: formatAmount(releasedBase, decimals),
+      reclaimed: formatAmount(reclaimedBase, decimals),
       outstanding: formatAmount(outstandingBase, decimals),
     },
     ...(disputeDetail ? { dispute: disputeDetail } : {}),

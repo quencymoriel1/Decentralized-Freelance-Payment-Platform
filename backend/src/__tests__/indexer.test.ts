@@ -2135,6 +2135,100 @@ describe("milestone_released events (issue #25)", () => {
     expect(db.milestoneRow(jobId, 0)).toMatchObject({ status: "RELEASED", releasedAmount: "10" });
     expect(db.jobStatus(ESCROW)).toBe("COMPLETED");
   });
+
+  it("does not double-count a replayed partial release event (#500)", async () => {
+    const db = new FakeMilestoneStore();
+    const jobId = db.seed(ESCROW, [{ amount: "10" }]);
+    const event = released(0, 40_000_000n);
+
+    await handleMilestoneReleased(event, db);
+    const afterFirst = structuredClone(db.milestoneRow(jobId, 0));
+
+    // A cursor rewind / redelivery replays the exact same event.
+    await handleMilestoneReleased(event, db);
+
+    expect(db.milestoneRow(jobId, 0)).toEqual(afterFirst);
+    expect(db.milestoneRow(jobId, 0)).toMatchObject({
+      status: "PENDING",
+      releasedAmount: "4",
+      releasedAt: null,
+    });
+    expect(db.jobStatus(ESCROW)).toBe("ACTIVE");
+  });
+
+  it("does not double-count a replayed full release event (#500)", async () => {
+    const db = new FakeMilestoneStore();
+    const jobId = db.seed(ESCROW, [{ amount: "10" }]);
+    const event = released(0, TEN);
+
+    await handleMilestoneReleased(event, db);
+    const afterFirst = structuredClone(db.milestoneRow(jobId, 0));
+
+    await handleMilestoneReleased(event, db);
+
+    expect(db.milestoneRow(jobId, 0)).toEqual(afterFirst);
+    expect(db.milestoneRow(jobId, 0)).toMatchObject({
+      status: "RELEASED",
+      releasedAmount: "10",
+    });
+    expect(db.jobStatus(ESCROW)).toBe("COMPLETED");
+  });
+
+  it("keeps amounts and statuses stable when the same event is applied concurrently (#500)", async () => {
+    const db = new FakeMilestoneStore();
+    const jobId = db.seed(ESCROW, [{ amount: "10" }, { amount: "10" }]);
+    const event = released(0, 40_000_000n);
+
+    // Two indexer instances racing on the same event.
+    await Promise.all([handleMilestoneReleased(event, db), handleMilestoneReleased(event, db)]);
+
+    expect(db.milestoneRow(jobId, 0)).toMatchObject({
+      status: "PENDING",
+      releasedAmount: "4",
+      releasedAt: null,
+    });
+    expect(db.milestoneRow(jobId, 1)).toMatchObject({
+      status: "PENDING",
+      releasedAmount: "0",
+    });
+    expect(db.jobStatus(ESCROW)).toBe("ACTIVE");
+  });
+
+  it("conserves funds across partial releases and replays of multiple milestones (#500)", async () => {
+    const db = new FakeMilestoneStore();
+    const jobId = db.seed(ESCROW, [{ amount: "10" }, { amount: "10" }]);
+
+    const partial0 = released(0, 40_000_000n);
+    const rest0 = released(0, 60_000_000n);
+    const partial1 = released(1, 25_000_000n);
+
+    // First pass, with each event replayed immediately after it lands.
+    for (const event of [partial0, rest0, partial1]) {
+      await handleMilestoneReleased(event, db);
+      await handleMilestoneReleased(event, db);
+    }
+
+    // 4 + 6 = 10 on milestone 0, 2.5 of 10 on milestone 1: nothing counted twice.
+    expect(db.milestoneRow(jobId, 0)).toMatchObject({
+      status: "RELEASED",
+      releasedAmount: "10",
+    });
+    expect(db.milestoneRow(jobId, 1)).toMatchObject({
+      status: "PENDING",
+      releasedAmount: "2.5",
+    });
+    // Milestone 1 is still open, so the job must not be settled yet.
+    expect(db.jobStatus(ESCROW)).toBe("ACTIVE");
+
+    // A full rewind replays the whole sequence; nothing may move.
+    const snapshot = [structuredClone(db.milestoneRow(jobId, 0)), structuredClone(db.milestoneRow(jobId, 1))];
+    for (const event of [partial0, rest0, partial1]) {
+      await handleMilestoneReleased(event, db);
+    }
+
+    expect([db.milestoneRow(jobId, 0), db.milestoneRow(jobId, 1)]).toEqual(snapshot);
+    expect(db.jobStatus(ESCROW)).toBe("ACTIVE");
+  });
 });
 describe("approved event persistence (#519)", () => {
   const ARB_A = Keypair.random().publicKey();

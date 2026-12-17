@@ -40,26 +40,42 @@ cd frontend && vercel deploy --prod
 rustup target add wasm32v1-none
 stellar keys generate deployer --network testnet --fund
 
-XLM_CONTRACT_ID=CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC \
-  scripts/deploy_testnet.sh
+# Uses the pinned testnet network and canonical testnet assets (USDC default).
+scripts/deploy_testnet.sh
 ```
 
 This builds the Wasm, deploys escrow/dispute/reputation, initializes them
 (`escrow.init(admin, dispute)`,
 `dispute.init(admin, arbitrators=[admin], threshold=1)`,
-`reputation.init(admin, escrow)`), and writes:
+`reputation.init(admin, escrow)`), configures and reads back on-chain state,
+and atomically writes:
 
-- `deployments/testnet.json` — the machine-readable record (the source of truth)
+- `deployments/testnet.json` — the machine-readable schema-v2 record and
+  deployment evidence (the source of truth): source commit/dirty state,
+  toolchain and soroban-sdk version, wasm paths and SHA-256 hashes, deployed
+  ids, deploy/init/configure transaction hashes and ledgers, full contract
+  configuration, and canonical asset metadata.
 - `frontend/.env` — the same ids as `VITE_*` vars (the previous file is backed up
   to `frontend/.env.bak`; set `KEEP_FRONTEND_ENV=1` to opt out)
 - `backend/.env.contracts` — `ESCROW_/DISPUTE_/REPUTATION_CONTRACT_ID` (plus the
-  XLM/USDC ids and `ARBITRATOR_ADDRESSES`) for the API
+  canonical USDC/XLM ids, `DEFAULT_ASSET=USDC` and `ARBITRATOR_ADDRESSES`) for
+  the API
 
-It also prints a **redeploy checklist**: the exact values to paste into the
-Render dashboard, because [`../render.yaml`](../render.yaml) no longer hardcodes
-contract ids. Updating only the frontend is what leaves the deployed backend
-indexing the superseded contracts (issue #91) — see
-[Redeploying the contracts](#redeploying-the-contracts).
+The script refuses custom asset overrides unless `ALLOW_CUSTOM_ASSETS=1`; a
+fresh testnet deploy therefore uses the canonical USDC SAC (and records the
+canonical XLM SAC as the alternative). It also prints a **redeploy checklist**
+and explorer links: the exact values to paste into the Render dashboard, because
+[`../render.yaml`](../render.yaml) no longer hardcodes contract ids. Updating
+only the frontend is what leaves the deployed backend indexing the superseded
+contracts (issue #91) — see [Redeploying the contracts](#redeploying-the-contracts).
+
+Verify the manifest and evidence offline before using the deployment:
+
+```bash
+node scripts/verify_deployment.mjs --manifest deployments/testnet.json
+node scripts/verify_deployment.mjs \
+  --manifest deployments/testnet.example.json --profile testnet --require-evidence
+```
 
 Verify with an end-to-end run before touching the frontend:
 
@@ -101,8 +117,8 @@ inlines them at build time, so **changing any of them requires a redeploy**:
 | `VITE_ESCROW_CONTRACT_ID` | from `deployments/testnet.json` |
 | `VITE_DISPUTE_CONTRACT_ID` | from `deployments/testnet.json` |
 | `VITE_REPUTATION_CONTRACT_ID` | from `deployments/testnet.json` |
-| `VITE_XLM_CONTRACT_ID` | `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC` |
-| `VITE_USDC_CONTRACT_ID` | empty until a USDC SAC is configured |
+| `VITE_XLM_CONTRACT_ID` | canonical testnet XLM SAC `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC` (optional; used for XLM profile) |
+| `VITE_USDC_CONTRACT_ID` | canonical testnet USDC SAC `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA` (default asset; an explicit empty string disables the asset instead of falling back) |
 | `VITE_API_URL` | the backend origin from step 3, e.g. `https://api.example.com` |
 | `VITE_READONLY_SOURCE` | optional — see *Read-only source* below; leave empty in the normal case |
 
@@ -135,9 +151,10 @@ stellar keys address readonly   # put this G... value in VITE_READONLY_SOURCE
 
 The same set (plus the optional `VITE_READONLY_SOURCE`) applies to the
 **containerised** frontend. `frontend/Dockerfile` declares every one of these as
-a build arg — `VITE_API_URL` and `VITE_XLM_CONTRACT_ID` included — and
-`docker-compose.yml` forwards each from the shell, so a container can be pointed
-at a non-local API and can offer XLM:
+a build arg — `VITE_API_URL`, `VITE_USDC_CONTRACT_ID` and `VITE_XLM_CONTRACT_ID`
+included — and `docker-compose.yml` forwards each from the shell with the
+canonical testnet assets as defaults, so a container can be pointed at a
+non-local API and offer USDC (default) and XLM:
 
 ```bash
 VITE_API_URL=https://api.example.com docker compose up --build
@@ -195,14 +212,20 @@ Build is `backend/Dockerfile`; it executes `node dist/server.js`. Attach a Postg
 | `STELLAR_NETWORK` | `testnet` |
 | `SOROBAN_RPC_URL` | `https://soroban-testnet.stellar.org` |
 | `ESCROW_CONTRACT_ID` / `DISPUTE_CONTRACT_ID` / `REPUTATION_CONTRACT_ID` | from `deployments/testnet.json`. `render.yaml` does **not** set these — put them in the dashboard. Without them the indexer logs "No contract IDs configured" and does nothing; when they no longer match the record the API logs `[config] Contract IDs do not match the latest deploy` |
-| `XLM_CONTRACT_ID` | the testnet XLM SAC (stable across contract deploys, so it is committed in `render.yaml`) |
+| `USDC_CONTRACT_ID` | canonical testnet USDC SAC; committed in `render.yaml` (stable across contract deploys). Required when `DEFAULT_ASSET=USDC` |
+| `XLM_CONTRACT_ID` | canonical testnet XLM SAC; committed in `render.yaml`. Required when `DEFAULT_ASSET=XLM` |
+| `DEFAULT_ASSET` | asset used when a job creation request omits `asset` (`USDC` by default; `XLM` for an XLM-only local profile). Startup fails if the default asset has no contract id |
 | `ARBITRATOR_ADDRESSES` | comma-separated panel addresses allowed to call `POST /api/disputes/:id/resolve`. Set it alongside the contract ids; empty **disables** the route (it fails closed) |
 | `DEPLOYMENTS_FILE` | optional path to the deploy record for the startup freshness check; defaults to `deployments/testnet.json` |
 | `CORS_ORIGIN` | explicit `https://` origin(s), e.g. `https://your-app.vercel.app`. Required in production: empty, `*`, `http://` or localhost stops the backend at startup |
-| `METRICS_TOKEN` or `METRICS_USER` + `METRICS_PASSWORD` | **required in production** to protect `/metrics`; the endpoint fails closed if unset |
+| `METRICS_TOKEN` or `METRICS_USER` + `METRICS_PASSWORD` | **required in production** to protect `/metrics`; the endpoint fails closed (HTTP 401/503) if unset. Credentials are accepted **only** via the `Authorization` header (`Bearer <token>` or HTTP Basic) — query-string tokens such as `?token=` are rejected and never logged. Comparisons use constant-time digest checks. For local development only, set `METRICS_ALLOW_UNAUTHENTICATED=true` to explicitly opt in to an unauthenticated `/metrics`; this flag is ignored in production |
+=======
 | `FRONTEND_URL` | `https://` origin used in email links (no localhost in production) |
-| `USDC_CONTRACT_ID` / `XLM_CONTRACT_ID` | at least one valid asset contract ID is required in production; all configured contract IDs must be distinct valid `C...` strkeys |
+| `DEFAULT_ASSET` / asset ids | the default asset must have a valid `C...` contract id in every environment (production included); all configured contract IDs (contracts + assets) must be distinct valid strkeys. The API rejects creating a job with an unconfigured asset with HTTP 400 and the missing env key |
 | `ALERT_WEBHOOK_URL` | optional `https://` webhook for indexer and SLO alerts |
+| `WEBHOOK_ALLOW_HTTP` | development-only opt-in that permits plain `http://` webhook targets (default `false`; ignored in production) |
+| `WEBHOOK_ALLOWED_HOSTS` | optional comma-separated allowlist of additional webhook hostnames; private/loopback/link-local/metadata targets remain blocked |
+=======
 | `INDEXER_POLL_INTERVAL_MS` | `5000` is fine; raise it to reduce RPC traffic |
 | `AUTH_RATE_LIMIT_MAX` / `AUTH_RATE_LIMIT_WINDOW_MS` | Per-IP budget for each wallet-auth route, counted separately (default `10` per `60000` ms). Raise it only if a shared NAT makes legitimate logins collide |
 | `REDIS_URL` | Enables shared rate limits, one-time SSE stream tickets, and cross-replica message pub/sub. Recommended for any multi-replica deployment; without it fan-out and tickets are process-local |
@@ -213,10 +236,13 @@ Build is `backend/Dockerfile`; it executes `node dist/server.js`. Attach a Postg
 
 Run `cd backend && npm run preflight` before starting a deployment (add
 `-- --on-chain` to verify contract pointers), and run
-`node scripts/preflight.mjs --env-file backend/.env.contracts --deployments deployments/testnet.json --require-network testnet`
-after a contract deploy. Production startup refuses stale contract IDs,
-on-chain drift, missing contract/asset IDs, `ENABLE_API_DOCS=true`, insecure
-URLs/secrets and unauthenticated metrics, printing every problem at once.
+`node scripts/preflight.mjs --env-file backend/.env.contracts --deployments deployments/testnet.json --require-network testnet --profile testnet`
+after a contract deploy (`--profile local` for a local/custom profile).
+Production startup refuses stale contract IDs, on-chain drift, a default asset
+without a contract id, mismatched SAC metadata, `ENABLE_API_DOCS=true`,
+insecure URLs/secrets and unauthenticated metrics, printing every problem at
+once. Backend startup also verifies on-chain contract configuration and asset
+metadata (symbol/decimals) when Soroban RPC is reachable.
 
 Any managed Postgres works. [Tiger Cloud](https://www.tigerdata.com/cloud) has a
 free tier (two services, 750 MB each) and speaks plain PostgreSQL, so Prisma
@@ -241,33 +267,90 @@ Consequences for hosts:
   logging or uploads, give the path an explicit owner (`COPY --chown=...`)
   rather than reverting to root.
 
+### Metrics endpoint authentication (issue #490)
+
+`GET /metrics` exposes internal route names, counters and potentially user/escrow
+identifiers, so it is protected by `metricsAuth` (`backend/src/middleware/metricsAuth.ts`):
+
+- **Fail closed.** When `METRICS_TOKEN` (or `METRICS_USER` + `METRICS_PASSWORD`) is
+  unset, requests are denied (401/503) instead of being allowed through. Production
+  startup config validation refuses to boot with unauthenticated metrics.
+- **Header-only credentials.** Supply the token as `Authorization: Bearer <token>`
+  or HTTP Basic credentials. Tokens in query strings (`?token=...`) are rejected
+  outright so they cannot leak via access logs, proxies or referrers.
+- **Constant-time comparison.** Credentials are compared as fixed-length digests
+  using `crypto.timingSafeEqual`.
+- **Local development opt-in.** Set `METRICS_ALLOW_UNAUTHENTICATED=true` to allow
+  unauthenticated `/metrics` on a developer machine. The flag has no effect when
+  `NODE_ENV=production`.
+
+### Webhook delivery security policy (issue #492)
+
+Webhook subscriptions (`POST /api/webhooks`) and the delivery worker
+(`backend/src/lib/webhooks.ts`) enforce an SSRF-safe outbound policy:
+
+- **HTTPS required.** Subscription URLs must use `https://`. Plain `http://` is
+  rejected unless `WEBHOOK_ALLOW_HTTP=true` is set for local development.
+- **No embedded credentials.** URLs containing `user:pass@` are rejected.
+- **Private targets blocked.** After DNS resolution, every destination IP is
+  checked and loopback (`127.0.0.0/8`, `::1`), RFC1918 (`10/8`, `172.16/12`,
+  `192.168/16`), link-local/metadata (`169.254.0.0/16`, `fe80::/10`), multicast,
+  reserved and internal-only hostnames (`localhost`, `*.internal`, etc.) are
+  refused. Validation runs again at delivery time to defeat DNS rebinding.
+- **Redirects are not followed automatically.** Redirect targets are re-validated
+  against the same policy, or the delivery is failed.
+- **Bounded outbound requests.** Deliveries use a request timeout and a maximum
+  response body size so a slow or hostile endpoint cannot exhaust worker resources.
+- **Deployment allowlist.** Use `WEBHOOK_ALLOWED_HOSTS` to restrict or extend the
+  set of permitted webhook hostnames for a given deployment; private ranges stay
+  blocked regardless.
+
 ### Health and sanity checks after deploying
 
-The API now exposes two endpoints:
+`/health` and `/ready` run the same checks; `/health` is the
+liveness/container probe and `/ready` is intended for orchestrator traffic
+gating. Status semantics (always inspect the JSON body — a 200 can be degraded):
 
-1. **GET /health** – Lightweight liveness probe for the container orchestration.
-   - Probes PostgreSQL connectivity with `SELECT 1`.
-   - Probes the indexer cursor: must have advanced beyond ledger 0.
-   - Returns **200** `{ status: "ok", db: true, indexer: true }` when both are healthy.
-   - Returns **503** `{ status: "unhealthy", db: false/indexer: false }` when either dependency is down.
-   - Returns **200** `{ status: "degraded", db: true, indexer: false, message: "..." }` when the indexer has not advanced recently (stale cursor).
+- **503 `unhealthy`** `{ status: "unhealthy", db, indexer, rpc, ... }` when
+  PostgreSQL is unreachable or the in-process indexer loop is not running.
+- **503 `degraded`** when Soroban RPC is unreachable, or when a configured read
+  replica is disconnected / past `REPLICA_LAG_THRESHOLD_MS`.
+- **200 `degraded`** `{ indexer: false, message: "Indexer has not advanced recently" }`
+  when the indexer cursor is stale and has not advanced recently.
+- **200 `degraded`** `{ indexer: true }` when the indexer loop is alive but
+  reconciliation is degraded/stale/failed (diagnostic fields explain which).
+- **200 `ok`** with `{ status: "ok", db: true, indexer: true, rpc: true }` when
+  healthy (plus optional `replication` / `reconciliation` details).
 
-2. **GET /ready** – Readiness check for monitoring / platform flow control.
-   - Same checks as `/health` but intended for orchestrators to gate traffic.
-   - Platforms (Render, Railway, Fly) should use this as the `healthCheckPath` or `readinessProbe`.
-   - Returns **200** when fully ready, **503** when any dependency is unhealthy.
+Production has no Swagger/OpenAPI docs: `/api/docs` and
+`/api/docs/openapi.json` return 404 (and `ENABLE_API_DOCS=true` is rejected at
+startup). Staging/local expose them unless explicitly configured otherwise.
+The smoke test below encodes that environment expectation.
 
 #### After deploying, verify:
 
 ```bash
-# Liveness – container orchestration knows if API is functional
+# Liveness – inspect status AND body
 curl -fsS "$API_URL/health"
-# {"status":"ok","db":true,"indexer":true}
+# {"status":"ok","db":true,"indexer":true,"rpc":true}
 
 # Readiness – platform should use this to decide whether to route traffic
 curl -fsS "$API_URL/ready"
-# {"status":"ok","db":true,"indexer":true}
+
+# Full environment-aware smoke suite (health/readiness, docs expectation,
+# public listings, manifest/env contract checks, economics read, SEP-53 auth,
+# report-only build routes, CORS/security headers, exit criteria 0/1/2)
+./scripts/smoke_test.sh --env production --url "$API_URL" \
+  --cors https://your-app.vercel.app --manifest deployments/testnet.json
 ```
+
+`smoke_test.sh` exits `0` only when all required checks pass (1 = failure,
+2 = usage/config error); stale indexer, 503 health, RPC failure, docs mismatch,
+auth failure, missing contract config or failed contract read fail the run.
+Pass `--on-chain` to also simulate read-only Soroban getters over RPC and
+`--require-evidence` to require complete deployment evidence. It never prints
+tokens, signatures, nonces, secret keys or env-file values. See the script's
+`--help` for profile defaults and all options.
 
 Then indexer progress — the cursor should be advancing past 0:
 
@@ -403,60 +486,117 @@ The chat stream is `GET /api/messages/:jobId/stream`. Browsers obtain a short-li
 
 ---
 
-## 5. Database Maintenance & Historical Archiving
+## 5. Database Maintenance, Retention & Soft Archiving
 
-As platform volume scales, operational tables (`Job`, `Milestone`, `Deliverable`, `Message`, `ChainEvent`, and `Proposal`) grow continuously. Unpruned historical records lead to PostgreSQL B-tree index bloat, increased buffer cache churn, and degraded performance for queries filtering live, active jobs (issue #272).
+Operational tables grow continuously. Two scheduled jobs keep them bounded
+without sacrificing audit data or reputation history:
 
-### Archiving Schema & Cold Storage (`ArchivedJob`)
+- **Retention cleanup** removes expired credentials and old webhook deliveries.
+- **Soft archival** marks old completed/refunded jobs as archived and stores a
+  PII-minimized snapshot. It never hard-deletes the live job graph.
 
-Completed and refunded jobs past their operational retention window (default: 365 days) are moved to cold archive storage (`ArchivedJob` model). 
+### Retention Cleanup (issues #239, #554)
 
-Each archive entry captures a full relational JSON snapshot (`archiveData`) containing:
-- Root job attributes, client and freelancer IDs, asset, and total amount.
-- Milestones with original amounts, descriptions, and release progress.
-- Attached deliverables and off-chain file records.
-- Participant communication history (`Message` records).
-- Submitted freelancer proposals and proposed rates.
-- Arbitrated dispute records and approved settlement shares.
-- Mutual reputation ratings and scores.
-- Associated on-chain transaction hashes and event logs (`ChainEvent`).
+`backend/src/lib/cleanup.ts` runs on the leader replica (guarded by the
+`IndexerLease` lease with contract id `cleanup`) and deletes rows in bounded
+primary-key batches:
+
+| Table | Deleted when | Notes |
+|---|---|---|
+| `AuthNonce` | `expiresAt < now` | 60-second nonces that were never used |
+| `UserSession` | `expiresAt < now` | sessions that were never logged out |
+| `EmailVerificationToken` | `expiresAt < now` | expired verification secrets |
+| `WebhookDelivery` (`SUCCESS`) | `updatedAt` older than success retention | safe completed deliveries |
+| `WebhookDelivery` (`DEAD_LETTER`) | `updatedAt` older than dead-letter retention | terminal failures |
+
+`PENDING_RETRY` deliveries are **never** deleted by cleanup, so the retry worker
+cannot lose a delivery that may still be replayed. Deleted row counts are
+logged and exported as `freelance_cleanup_deleted_rows_total{target=...}`.
+
+Configuration (see `backend/.env.example`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CLEANUP_INTERVAL_MS` | `900000` (15 min) | Sweep interval. `0` disables the scheduled job. |
+| `CLEANUP_BATCH_SIZE` | `500` | Rows selected/deleted per batch. |
+| `WEBHOOK_DELIVERY_SUCCESS_RETENTION_DAYS` | `30` | Retention for `SUCCESS` deliveries. |
+| `WEBHOOK_DELIVERY_DEAD_LETTER_RETENTION_DAYS` | `90` | Retention for `DEAD_LETTER` deliveries. |
+
+### Soft Archiving & Restore (issues #272, #553)
+
+Completed and refunded jobs older than `ARCHIVE_RETENTION_DAYS` (default 365)
+are **soft-archived**:
+
+1. `Job.archivedAt` is set, hiding the job from active listings while keeping it
+   readable by id.
+2. An `ArchivedJob` row is upserted with an auditable JSON snapshot
+   (`archiveData`, schema version 2) and PII minimization: message bodies,
+   proposal cover letters, rating comments and private attachment URLs are
+   redacted, while financial, status, rating scores and chain-event data stay.
+3. No relational rows are deleted. `Rating` rows remain in place, so
+   reputation aggregates and history never drift.
+4. Rating, milestone, deliverable, message, proposal, dispute, saved-job and
+   notification rows stay linked to the live job and become fully visible again
+   on restore.
+
+Each job is claimed and archived in one retryable transaction
+(`where: { id, archivedAt: null }`), so concurrent workers cannot duplicate an
+archive and already-archived jobs are skipped idempotently. Errors are recorded
+per job without stopping the rest of the batch.
+
+**Restore** clears `Job.archivedAt` and removes the `ArchivedJob` row in one
+transaction. The live graph and ratings were never removed, so the round-trip is
+complete.
+
+**Admin API** (requires `requireAuth` plus an address in
+`INDEXER_ADMIN_ADDRESSES`):
+
+- `GET /api/admin/archive?limit=&offset=&status=&clientId=&freelancerId=` — list archived jobs
+- `GET /api/admin/archive/:id` — read one archive snapshot
+- `POST /api/admin/archive/:id/restore` — restore a job (clears `archivedAt`)
+- `POST /api/admin/archive/run` — bounded archive pass (`dryRun: true` supported)
+
+**Scheduler configuration** (`backend/.env.example`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ARCHIVE_INTERVAL_MS` | `0` | Sweep interval. `0` disables the scheduled worker (CLI/API still work). |
+| `ARCHIVE_RETENTION_DAYS` | `365` | Minimum age (`updatedAt`) before a terminal job is eligible. |
+| `ARCHIVE_BATCH_SIZE` | `50` | Jobs processed per batch (max 100 batches per run). |
+| `ARCHIVE_DRY_RUN` | `false` | Log eligibility without writing when `true`. |
+| `ARCHIVE_ENCRYPTION_KEY` | unset | Required for encrypted disk exports (32 bytes as 64 hex chars, base64, or 32 UTF-8 chars). |
+
+The scheduled worker runs under an `IndexerLease` (contract id `archive`) so
+only one replica archives at a time, and never overlaps itself.
 
 ### Archival CLI Script (`scripts/archive_historical_jobs.ts`)
 
-The maintenance CLI script scans for jobs with terminal statuses (`COMPLETED`, `REFUNDED`) whose `updatedAt` exceeds the retention cutoff date.
-
 ```bash
-# Preview eligible jobs older than 365 days without making database changes
+# Preview eligible jobs older than 365 days without database writes
 npx --prefix backend tsx ../scripts/archive_historical_jobs.ts --dry-run
 
-# Archive completed/refunded jobs older than 180 days in batches of 100, saving JSON files to disk
+# Soft-archive completed/refunded jobs older than 180 days in batches of 100
 npx --prefix backend tsx ../scripts/archive_historical_jobs.ts \
   --retention-days 180 \
-  --batch-size 100 \
+  --batch-size 100
+
+# Encrypted export to disk (AES-256-GCM, async write, file mode 0600, dir 0700)
+ARCHIVE_ENCRYPTION_KEY=<32-byte-key> \
+  npx --prefix backend tsx ../scripts/archive_historical_jobs.ts \
   --export-dir ./archives/2026
+
+# Operator read / restore / list / export
+npx --prefix backend tsx ../scripts/archive_historical_jobs.ts --list
+npx --prefix backend tsx ../scripts/archive_historical_jobs.ts --show <jobId>
+npx --prefix backend tsx ../scripts/archive_historical_jobs.ts --restore <jobId>
+npx --prefix backend tsx ../scripts/archive_historical_jobs.ts --export <jobId> --export-dir ./archives/2026
 ```
 
-#### Foreign Key Pruning Order
-
-PostgreSQL enforces relational foreign key constraints across jobs and dependent entities. To prevent foreign key constraint violations during deletion, each archived job is processed in an isolated transaction executing cascade deletions in the following strict dependency order:
-
-1. `Deliverable` records (attached to milestone IDs)
-2. `Milestone` records (attached to `jobId`)
-3. `Message` records (conversation between participants)
-4. `Proposal` records (submitted applications)
-5. `Dispute` records (arbitration cases)
-6. `Rating` records (job reputation feedback)
-7. `SavedJob` records (bookmarks)
-8. `Notification` records (job-specific alert records)
-9. Root `Job` record
-
-### Scheduled Archiving (Cron Job)
-
-In production container environments (Render/Railway/VPS), run the archival script as a recurring cron job (e.g., weekly at 02:00 UTC on Sundays):
-
-```cron
-0 2 * * 0 cd /app && npx --prefix backend tsx ../scripts/archive_historical_jobs.ts --retention-days 365 --batch-size 250 >> /var/log/job-archiving.log 2>&1
-```
+Plaintext disk snapshots are not supported. Disk exports are encrypted with
+AES-256-GCM and written asynchronously with owner-only permissions; the
+encryption key must be supplied via `ARCHIVE_ENCRYPTION_KEY` and never
+committed. Archived jobs remain readable through the admin API and CLI even if
+no local export is written.
 
 ### High-Volume Partitioning Strategy (`ChainEvent` & `Message`)
 

@@ -56,11 +56,15 @@ describe("SECURITY.md known limitations", () => {
     expect(knownLimitations).toMatch(/rolling window/i);
   });
 
-  it("keeps the USDC limitation that is still accurate", () => {
-    expect(knownLimitations).toMatch(/USDC is not yet configured on testnet/i);
-    expect(fromRepoRoot("deployments/testnet.json")).toMatch(
-      /"usdc_contract_id": ""/,
+  it("keeps the asset-configuration limitation accurate for the canonical testnet assets", () => {
+    expect(knownLimitations).not.toMatch(/USDC is not yet configured/i);
+    expect(knownLimitations).toMatch(/DEFAULT_ASSET/);
+    expect(knownLimitations).toMatch(/canonical USDC/i);
+    const manifest = fromRepoRoot("deployments/testnet.json");
+    expect(manifest).toMatch(
+      /"usdc_contract_id": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA"/,
     );
+    expect(manifest).toMatch(/"default_asset": "USDC"/);
   });
 
   it("tells readers how to re-verify the claims", () => {
@@ -94,5 +98,7 @@ describe("SECURITY.md known limitations", () => {
     expect(fromRepoRoot("backend/src/indexer.ts")).toMatch(/IndexerCursor/);
     expect(fromRepoRoot("backend/src/indexer.ts")).toMatch(/IndexerDeadLetter/);
     expect(fromRepoRoot("scripts/deploy_testnet.sh")).toMatch(/--threshold 1/);
+    expect(fromRepoRoot("backend/src/lib/configSchema.ts")).toMatch(/DEFAULT_ASSET/);
+    expect(fromRepoRoot("frontend/src/lib/assets.ts")).toMatch(/USDC/);
   });
 });

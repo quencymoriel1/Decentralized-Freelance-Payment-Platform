@@ -224,6 +224,23 @@ pub struct Refunded {
     pub amount: i128,
 }
 
+/// A single milestone's outstanding remainder was refunded to the client as
+/// part of a terminal escrow refund (`reclaim_expired` or
+/// `reclaim_after_dispute_timeout`).
+///
+/// Emitted once per unreleased milestone, before the aggregate [`Refunded`]
+/// event, so indexers can mirror per-milestone settlement without inferring it
+/// from the job-level status. `amount` is the remainder refunded for this
+/// milestone (`amount - released_amount`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MilestoneRefunded {
+    #[topic]
+    pub escrow_id: u64,
+    pub index: u32,
+    pub amount: i128,
+}
+
 /// An unfunded `Created` escrow was closed by its client. Terminal state, and
 /// the signal for indexers to stop mirroring a job that will never be funded.
 #[contractevent]
@@ -1026,7 +1043,9 @@ impl EscrowContract {
         let (initiator, bond) = Self::take_dispute_bond(&env, escrow_id);
         Self::release_active_count(&env, &initiator);
 
-        // Effects before interaction.
+        // Effects before interaction: settle every unreleased milestone so no
+        // milestone looks payable after the terminal refund.
+        let refunded_milestones = Self::settle_refunded_milestones(&mut escrow)?;
         escrow.status = EscrowStatus::Refunded;
         Self::save(&env, escrow_id, &escrow);
 
@@ -1041,6 +1060,15 @@ impl EscrowContract {
                 escrow_id,
                 initiator,
                 amount: bond,
+            }
+            .publish(&env);
+        }
+
+        for (index, amount) in refunded_milestones.iter() {
+            MilestoneRefunded {
+                escrow_id,
+                index: *index,
+                amount: *amount,
             }
             .publish(&env);
         }
@@ -1140,7 +1168,9 @@ impl EscrowContract {
 
         let unreleased = Self::remaining(&escrow)?;
 
-        // Effects before interaction.
+        // Effects before interaction: settle every unreleased milestone so no
+        // milestone looks payable after the terminal refund.
+        let refunded_milestones = Self::settle_refunded_milestones(&mut escrow)?;
         escrow.status = EscrowStatus::Refunded;
         Self::save(&env, escrow_id, &escrow);
 
@@ -1151,6 +1181,15 @@ impl EscrowContract {
                 &escrow.client,
                 &unreleased,
             );
+        }
+
+        for (index, amount) in refunded_milestones.iter() {
+            MilestoneRefunded {
+                escrow_id,
+                index: *index,
+                amount: *amount,
+            }
+            .publish(&env);
         }
 
         Refunded {
@@ -1262,6 +1301,14 @@ impl EscrowContract {
         Self::load_dispute_deadline(&env, escrow_id).ok_or(EscrowError::NotFound)
     }
 
+    /// Read the configured admin address (view).
+    pub fn get_admin(env: Env) -> Result<Address, EscrowError> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)
+    }
+
     /// Read the configured dispute contract (view).
     pub fn dispute_contract(env: Env) -> Result<Address, EscrowError> {
         env.storage()
@@ -1357,6 +1404,37 @@ impl EscrowContract {
             return Err(EscrowError::InvalidDisputeContract);
         }
         Ok(())
+    }
+
+    /// Mark every unreleased milestone as settled (fully released) and return
+    /// the `(index, refunded_amount)` pairs for the milestones that were
+    /// settled by this refund, so callers can emit per-milestone events.
+    ///
+    /// Mirrors `reclaim_milestone`: the milestone's `released_amount` is set to
+    /// its full `amount` and `released` is set to `true`, so the remainder can
+    /// neither be released to the freelancer nor reclaimed a second time.
+    fn settle_refunded_milestones(
+        escrow: &mut EscrowData,
+    ) -> Result<Vec<(u32, i128)>, EscrowError> {
+        let mut refunded: Vec<(u32, i128)> = Vec::new(&escrow.milestones.env());
+        for i in 0..escrow.milestones.len() {
+            let mut m = escrow
+                .milestones
+                .get(i)
+                .ok_or(EscrowError::MilestoneIndexOutOfBounds)?;
+            if m.released {
+                continue;
+            }
+            let remainder = m
+                .amount
+                .checked_sub(m.released_amount)
+                .ok_or(EscrowError::Overflow)?;
+            m.released_amount = m.amount;
+            m.released = true;
+            escrow.milestones.set(i, m);
+            refunded.push_back((i, remainder));
+        }
+        Ok(refunded)
     }
 
     /// Sum of amounts still unpaid across all milestones (funds still held).

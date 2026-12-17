@@ -135,6 +135,8 @@ jobsRouter.get("/", async (req, res, next) => {
       // Cancelled jobs are withdrawn, not open work: hide them from the
       // default listing (issue #81). They stay reachable by id, and an
       // explicit `?status=CANCELLED` still lists them for history/audit.
+      // Soft-archived jobs stay readable by id but never appear in active listings (#553).
+      archivedAt: null,
       ...(status ? { status } : { status: { not: "CANCELLED" as const } }),
       ...(asset ? { asset } : {}),
       ...(client ? { client: { stellarAddress: client } } : {}),
@@ -284,6 +286,12 @@ jobsRouter.post("/", requireAuth, idempotency(), validate(createJobSchema), asyn
     } catch (err) {
       if (err instanceof UnknownAssetError) throw new AppError(400, err.message);
       throw err;
+    }
+    if (!config[assetInfo.configKey]) {
+      throw new AppError(
+        400,
+        `No contract configured for asset ${assetInfo.symbol} (${assetInfo.configKey} is empty). Configure the ${assetInfo.symbol} SAC contract or choose a configured asset.`,
+      );
     }
 
     const client = await prisma.user.findUnique({

@@ -5,6 +5,7 @@ import {
   dispatchWebhooksForEvent,
   processPendingWebhookDeliveries,
   startWebhookRetryWorker,
+  validateWebhookUrl,
   type WebhookStore,
 } from "../lib/webhooks";
 
@@ -549,6 +550,191 @@ describe("Webhook delivery and signature (issue #313)", () => {
       expect(runResult.processed).toBe(0);
 
       worker.stop();
+    });
+  });
+
+  describe("SSRF and HTTPS protections (issue #492)", () => {
+    const secret = "test-webhook-secret-key-12345";
+    const payload = JSON.stringify({ event: "escrow.funded", data: { escrowId: "999" } });
+
+    const publicLookup = vi.fn().mockResolvedValue([{ address: "93.184.216.34", family: 4 }]);
+
+    const blockedUrls: Array<[string, string]> = [
+      ["plain HTTP", "http://example.com/webhook"],
+      ["localhost hostname", "https://localhost/webhook"],
+      ["127.0.0.1 loopback", "https://127.0.0.1/webhook"],
+      ["IPv6 loopback ::1", "https://[::1]/webhook"],
+      ["10/8 private range", "https://10.0.0.5/webhook"],
+      ["192.168/16 private range", "https://192.168.1.10/webhook"],
+      ["172.16/12 private range", "https://172.16.0.1/webhook"],
+      ["link-local metadata IP", "https://169.254.169.254/latest/meta-data/"],
+      ["IPv6 link-local", "https://[fe80::1]/webhook"],
+      ["credentials in URL", "https://user:pass@example.com/webhook"],
+    ];
+
+    it.each(blockedUrls)("rejects %s", async (_label, url) => {
+      const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+
+      const result = await deliverWebhookWithRetry(url, payload, secret, "escrow.funded", {
+        fetchFn: mockFetch as unknown as typeof fetch,
+        lookupFn: publicLookup,
+        initialDelayMs: 1,
+        maxRetries: 1,
+      });
+
+      expect(result.success).toBe(false);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it("rejects hostnames that resolve to private IPs after DNS resolution", async () => {
+      const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+      const privateLookup = vi.fn().mockResolvedValue([{ address: "10.1.2.3", family: 4 }]);
+
+      const result = await deliverWebhookWithRetry(
+        "https://internal-service.example/webhook",
+        payload,
+        secret,
+        "escrow.funded",
+        {
+          fetchFn: mockFetch as unknown as typeof fetch,
+          lookupFn: privateLookup,
+          initialDelayMs: 1,
+          maxRetries: 1,
+        },
+      );
+
+      expect(result.success).toBe(false);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it("blocks DNS rebinding where resolution changes to a private IP at delivery time", async () => {
+      const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+      const rebindingLookup = vi
+        .fn()
+        .mockResolvedValueOnce([{ address: "93.184.216.34", family: 4 }])
+        .mockResolvedValueOnce([{ address: "127.0.0.1", family: 4 }]);
+
+      // First validation passes (public IP)
+      await expect(
+        validateWebhookUrl("https://rebind.example/webhook", { lookupFn: rebindingLookup }),
+      ).resolves.toBeTruthy();
+
+      // Delivery-time resolution returns loopback and must be blocked
+      const result = await deliverWebhookWithRetry(
+        "https://rebind.example/webhook",
+        payload,
+        secret,
+        "escrow.funded",
+        {
+          fetchFn: mockFetch as unknown as typeof fetch,
+          lookupFn: rebindingLookup,
+          initialDelayMs: 1,
+          maxRetries: 1,
+        },
+      );
+
+      expect(result.success).toBe(false);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it("disables automatic redirects and blocks redirect-based bypasses", async () => {
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: false,
+        status: 302,
+        statusText: "Found",
+        headers: new Headers({ location: "http://169.254.169.254/latest/meta-data/" }),
+      });
+
+      const result = await deliverWebhookWithRetry(
+        "https://example.com/webhook",
+        payload,
+        secret,
+        "escrow.funded",
+        {
+          fetchFn: mockFetch as unknown as typeof fetch,
+          lookupFn: publicLookup,
+          initialDelayMs: 1,
+          maxRetries: 1,
+        },
+      );
+
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      const options = mockFetch.mock.calls[0][1];
+      expect(options.redirect).toBe("manual");
+      expect(result.success).toBe(false);
+    });
+
+    it("enforces outbound request timeout", async () => {
+      const mockFetch = vi.fn().mockImplementation(
+        (_url, options) =>
+          new Promise((_resolve, reject) => {
+            options.signal?.addEventListener("abort", () => {
+              reject(new Error("The operation was aborted"));
+            });
+          }),
+      );
+
+      const result = await deliverWebhookWithRetry(
+        "https://example.com/webhook",
+        payload,
+        secret,
+        "escrow.funded",
+        {
+          fetchFn: mockFetch as unknown as typeof fetch,
+          lookupFn: publicLookup,
+          timeoutMs: 10,
+          initialDelayMs: 1,
+          maxRetries: 1,
+        },
+      );
+
+      expect(result.success).toBe(false);
+      expect(mockFetch.mock.calls[0][1].signal).toBeDefined();
+    });
+
+    it("enforces response-size limits", async () => {
+      const oversized = "x".repeat(1024 * 1024 + 1);
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        text: async () => oversized,
+      });
+
+      const result = await deliverWebhookWithRetry(
+        "https://example.com/webhook",
+        payload,
+        secret,
+        "escrow.funded",
+        {
+          fetchFn: mockFetch as unknown as typeof fetch,
+          lookupFn: publicLookup,
+          maxResponseBytes: 1024,
+          initialDelayMs: 1,
+          maxRetries: 1,
+        },
+      );
+
+      expect(result.success).toBe(false);
+    });
+
+    it("accepts valid public HTTPS URLs", async () => {
+      const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
+
+      const result = await deliverWebhookWithRetry(
+        "https://example.com/webhook",
+        payload,
+        secret,
+        "escrow.funded",
+        {
+          fetchFn: mockFetch as unknown as typeof fetch,
+          lookupFn: publicLookup,
+          initialDelayMs: 1,
+        },
+      );
+
+      expect(result.success).toBe(true);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
     });
   });
 

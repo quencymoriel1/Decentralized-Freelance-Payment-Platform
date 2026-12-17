@@ -238,6 +238,17 @@ function decodeEvidenceCursor(cursor: string): { id: string; createdAt: Date } {
   }
 }
 
+/** Evidence quotas (#517): enforced transactionally per dispute. */
+export const MAX_EVIDENCE_ITEMS_PER_DISPUTE = 30;
+export const MAX_EVIDENCE_TOTAL_BYTES = 20 * 1024 * 1024;
+export const EVIDENCE_LIMITS = {
+  maxItems: MAX_EVIDENCE_ITEMS_PER_DISPUTE,
+  maxBytesPerItem: MAX_EVIDENCE_FILE_BYTES,
+  maxTotalBytes: MAX_EVIDENCE_TOTAL_BYTES,
+} as const;
+const EVIDENCE_MAX_PAGE_SIZE = 100;
+const EVIDENCE_DEFAULT_PAGE_SIZE = 20;
+
 const evidenceListQuerySchema = z.object({
   limit: z.coerce
     .number()
@@ -285,12 +296,18 @@ export const evidenceSchema = z
       });
     }
     if (value.fileUrl) {
-      const attachment = validateEvidenceAttachment(value);
-      if (!attachment.ok) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: attachment.message,
-        });
+      // An oversized inline payload is rejected by the route with a typed 413
+      // (EVIDENCE_ITEM_TOO_LARGE), so defer that case instead of turning it into
+      // a generic 400 here.
+      const inline = value.fileUrl.startsWith("data:") ? parseInlineDataUrl(value.fileUrl) : null;
+      if (!inline || inline.buffer.length <= MAX_EVIDENCE_FILE_BYTES) {
+        const attachment = validateEvidenceAttachment(value);
+        if (!attachment.ok) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: attachment.message,
+          });
+        }
       }
     }
   });
@@ -509,6 +526,32 @@ disputesRouter.post(
   },
 );
 
+// GET /api/disputes/economics — configured anti-griefing bond/limit (#520).
+//
+// Read live from the escrow contract and fail closed: a failed read is a 502,
+// never fabricated defaults.
+disputesRouter.get("/economics", async (_req, res, next) => {
+  try {
+    let economics;
+    try {
+      economics = await fetchDisputeEconomics();
+    } catch {
+      throw new AppError(
+        502,
+        "Could not read dispute economics from the escrow contract",
+        "ESCROW_ECONOMICS_READ_FAILED",
+      );
+    }
+    res.json({
+      bondAmount: economics.bondAmount,
+      maxActiveDisputesPerAddress: economics.maxActiveDisputesPerAddress,
+      asset: "base units of the job escrow token",
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // GET /api/disputes/:id
 //
 // A PENDING row is not a dispute yet — it is an intent whose transaction was
@@ -618,6 +661,15 @@ disputesRouter.post(
       const { note, fileName, fileUrl, fileSize, fileType } = req.body as z.infer<
         typeof evidenceSchema
       >;
+      const inline = fileUrl ? parseInlineDataUrl(fileUrl) : null;
+      if (inline && inline.buffer.length > MAX_EVIDENCE_FILE_BYTES) {
+        throw new AppError(
+          413,
+          "Attachment must be 2 MB or smaller",
+          "EVIDENCE_ITEM_TOO_LARGE",
+          [{ field: "fileUrl", issue: "Attachment exceeds the 2 MB per-item limit" }],
+        );
+      }
       const attachment = fileUrl
         ? validateEvidenceAttachment({ fileName, fileUrl, fileSize, fileType })
         : null;
@@ -625,17 +677,58 @@ disputesRouter.post(
         throw new AppError(400, attachment.message);
       }
 
-      const evidence = await prisma.disputeEvidence.create({
-        data: {
-          disputeId: dispute.id,
-          authorId: author.id,
-          note: note ?? null,
-          fileName: fileName ?? null,
-          fileUrl: fileUrl ?? null,
-          fileSize: fileSize ?? null,
-          fileType: attachment?.ok ? attachment.normalizedFileType : null,
-        },
-        include: { author: evidenceAuthor },
+      const file = describeFile(fileUrl, fileSize);
+      const attachmentBytes = file.bytes;
+
+      const created = await prisma.$transaction(async (tx) => {
+        // Serialize quota checks per dispute so concurrent uploads cannot both
+        // pass the count/byte checks and overshoot the limits.
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`dispute-evidence:${dispute.id}`}))`;
+
+        const itemCount = await tx.disputeEvidence.count({
+          where: { disputeId: dispute.id },
+        });
+        if (itemCount >= MAX_EVIDENCE_ITEMS_PER_DISPUTE) {
+          throw new AppError(
+            409,
+            `A dispute can contain at most ${MAX_EVIDENCE_ITEMS_PER_DISPUTE} evidence items`,
+            "EVIDENCE_COUNT_LIMIT",
+            [{ field: "items", issue: "Evidence item quota reached" }],
+          );
+        }
+
+        const aggregate = await tx.disputeEvidence.aggregate({
+          where: { disputeId: dispute.id },
+          _sum: { fileSize: true },
+        });
+        const currentBytes = aggregate._sum?.fileSize ?? 0;
+        if (currentBytes + attachmentBytes > MAX_EVIDENCE_TOTAL_BYTES) {
+          throw new AppError(
+            409,
+            "Dispute evidence exceeds the aggregate attachment size limit",
+            "EVIDENCE_BYTES_LIMIT",
+            [{ field: "totalBytes", issue: "Evidence byte quota exceeded" }],
+          );
+        }
+
+        const evidence = await tx.disputeEvidence.create({
+          data: {
+            disputeId: dispute.id,
+            authorId: author.id,
+            note: note ?? null,
+            fileName: fileName ?? null,
+            fileUrl: fileUrl ?? null,
+            fileSize: fileSize ?? (inline ? inline.buffer.length : null),
+            fileType: attachment?.ok ? attachment.normalizedFileType : null,
+            checksum: file.checksum,
+          },
+          include: { author: evidenceAuthor },
+        });
+
+        return {
+          evidence,
+          usage: { items: itemCount + 1, totalBytes: currentBytes + attachmentBytes },
+        };
       });
 
       res.status(201).json({

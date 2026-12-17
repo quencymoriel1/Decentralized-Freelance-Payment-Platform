@@ -136,3 +136,57 @@ describe("route argument builders", () => {
     expect(tag(nativeToScVal(25_000_000n))).toBe("scvU64");
   });
 });
+
+describe("monetary ScVal arguments are exact base units", () => {
+  const I128_MAX = (1n << 127n) - 1n;
+  const I128_MIN = -(1n << 127n);
+
+  it("preserves exact base-unit values at precision boundaries", () => {
+    // 0/6/7/8/18-decimal tokens all land on the same i128 path; the encoder
+    // must never round-trip through a JS number.
+    const boundaries = [
+      0n,
+      1n,
+      10n ** 6n,
+      10n ** 7n,
+      10n ** 8n,
+      10n ** 18n,
+      // Beyond Number.MAX_SAFE_INTEGER (2^53 - 1): a float path would corrupt it.
+      (1n << 53n) + 1n,
+      I128_MAX,
+    ];
+
+    for (const amount of boundaries) {
+      const args = buildArbitrateArgs(1n, amount, 0n);
+      expect(tag(args[1])).toBe("scvI128");
+      expect(scValToNative(args[1])).toBe(amount);
+    }
+  });
+
+  it("encodes the full i128 range without loss", () => {
+    expect(scValToNative(scI128(I128_MAX))).toBe(I128_MAX);
+    expect(scValToNative(scI128(I128_MIN))).toBe(I128_MIN);
+    expect(tag(scI128(I128_MAX))).toBe("scvI128");
+    expect(tag(scI128(I128_MIN))).toBe("scvI128");
+  });
+
+  it("rejects values outside i128 bounds", () => {
+    expect(() => scI128(I128_MAX + 1n)).toThrow(/i128/i);
+    expect(() => scI128(I128_MIN - 1n)).toThrow(/i128/i);
+    expect(() => buildArbitrateArgs(1n, I128_MAX + 1n, 0n)).toThrow(/i128/i);
+  });
+
+  it("rejects non-bigint (Number float) monetary inputs", () => {
+    // A JS number cannot represent base units exactly past 2^53 and would
+    // silently truncate fractional precision, so it must be refused outright.
+    expect(() => scI128(25_000_000 as unknown as bigint)).toThrow();
+    expect(() => scI128(1.5 as unknown as bigint)).toThrow();
+    expect(() => buildArbitrateArgs(1n, 1.5 as unknown as bigint, 0n)).toThrow();
+  });
+
+  it("rejects fractional bigint amounts (invalid precision)", () => {
+    // Base units are integers; a fractional bigint is unrepresentable.
+    expect(() => scI128(1.5 as unknown as bigint)).toThrow();
+    expect(() => scI128(Number.NaN as unknown as bigint)).toThrow();
+  });
+});

@@ -28,9 +28,331 @@
  */
 
 import crypto from "node:crypto";
+import dns from "node:dns";
+import net from "node:net";
 import { prisma } from "../db";
 import { recordWebhookDeliveryMetrics } from "./metrics";
 import { recordWebhookSample } from "./slo";
+
+/**
+ * Outbound webhook URL policy (issue #492).
+ *
+ * Webhook targets are attacker-controlled, so every URL must be validated
+ * before a subscription is stored and again immediately before each delivery.
+ * Validation covers:
+ *  - scheme (HTTPS required unless an explicit development exception is set)
+ *  - embedded credentials (rejected)
+ *  - port policy (standard 443 only unless explicitly allowed)
+ *  - hostname deny-list (localhost, metadata hostnames, internal suffixes)
+ *  - resolved IP addresses (loopback, private, link-local, multicast, reserved)
+ *
+ * Deployments can extend the policy via environment variables:
+ *  - WEBHOOK_ALLOW_HTTP=true            allow plain HTTP (development only)
+ *  - WEBHOOK_ALLOW_NON_STANDARD_PORTS=true  allow ports other than 443
+ *  - WEBHOOK_ALLOWED_HOSTS=a.com,b.com  optional allow-list (exact or *.suffix)
+ *  - WEBHOOK_DENIED_HOSTS=x.com,y.com   additional deny-list entries
+ */
+export interface WebhookUrlPolicy {
+  allowHttp?: boolean;
+  allowNonStandardPorts?: boolean;
+  allowedHosts?: string[];
+  deniedHosts?: string[];
+  /** Custom DNS resolver, primarily for tests. */
+  resolveHost?: (hostname: string) => Promise<string[]>;
+}
+
+export class WebhookUrlError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WebhookUrlError";
+  }
+}
+
+const DEFAULT_DENIED_HOSTNAMES = [
+  "localhost",
+  "localhost.localdomain",
+  "metadata",
+  "metadata.google.internal",
+  "metadata.goog",
+  "instance-data",
+  "instance-data.ec2.internal",
+];
+
+const DEFAULT_DENIED_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".localdomain",
+  ".home.arpa",
+];
+
+function parseList(value: string | undefined): string[] {
+  if (!value) return [];
+  return value
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function envFlag(value: string | undefined): boolean {
+  return value === "true" || value === "1";
+}
+
+export function getDefaultWebhookUrlPolicy(): WebhookUrlPolicy {
+  return {
+    allowHttp: envFlag(process.env.WEBHOOK_ALLOW_HTTP),
+    allowNonStandardPorts: envFlag(process.env.WEBHOOK_ALLOW_NON_STANDARD_PORTS),
+    allowedHosts: parseList(process.env.WEBHOOK_ALLOWED_HOSTS),
+    deniedHosts: parseList(process.env.WEBHOOK_DENIED_HOSTS),
+  };
+}
+
+function ipv4ToInt(ip: string): number {
+  const parts = ip.split(".").map((p) => Number(p));
+  return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+}
+
+function isBlockedIpv4(ip: string): boolean {
+  const value = ipv4ToInt(ip);
+  const inRange = (base: string, bits: number): boolean => {
+    const baseValue = ipv4ToInt(base);
+    const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+    return (value & mask) === (baseValue & mask);
+  };
+  return (
+    inRange("0.0.0.0", 8) || // "this" network
+    inRange("10.0.0.0", 8) || // RFC1918
+    inRange("100.64.0.0", 10) || // CGNAT
+    inRange("127.0.0.0", 8) || // loopback
+    inRange("169.254.0.0", 16) || // link-local incl. 169.254.169.254 metadata
+    inRange("172.16.0.0", 12) || // RFC1918
+    inRange("192.0.0.0", 24) || // IETF protocol assignments
+    inRange("192.0.2.0", 24) || // TEST-NET-1
+    inRange("192.168.0.0", 16) || // RFC1918
+    inRange("198.18.0.0", 15) || // benchmarking
+    inRange("198.51.100.0", 24) || // TEST-NET-2
+    inRange("203.0.113.0", 24) || // TEST-NET-3
+    inRange("224.0.0.0", 4) || // multicast
+    inRange("240.0.0.0", 4) // reserved + broadcast
+  );
+}
+
+function expandIpv6(ip: string): number[] | null {
+  let address = ip.toLowerCase();
+  const zoneIndex = address.indexOf("%");
+  if (zoneIndex !== -1) address = address.slice(0, zoneIndex);
+
+  // Handle embedded IPv4 tail (e.g. ::ffff:127.0.0.1)
+  const lastColon = address.lastIndexOf(":");
+  const tail = address.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    if (!net.isIPv4(tail)) return null;
+    const octets = tail.split(".").map((p) => Number(p));
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    address = `${address.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = address.split("::");
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tailGroups = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - (head.length + tailGroups.length);
+  if (halves.length === 1 && head.length !== 8) return null;
+  if (missing < 0) return null;
+  const groups = [...head, ...Array(halves.length === 2 ? missing : 0).fill("0"), ...tailGroups];
+  if (groups.length !== 8) return null;
+
+  const result: number[] = [];
+  for (const group of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+    result.push(parseInt(group, 16));
+  }
+  return result;
+}
+
+function isBlockedIpv6(ip: string): boolean {
+  const groups = expandIpv6(ip);
+  if (!groups) return true; // unparseable -> fail closed
+
+  const isZeroPrefix = (count: number): boolean => groups.slice(0, count).every((g) => g === 0);
+
+  // ::/128 unspecified and ::1/128 loopback
+  if (isZeroPrefix(7) && (groups[7] === 0 || groups[7] === 1)) return true;
+  // IPv4-mapped ::ffff:0:0/96 and IPv4-compatible ::/96
+  if (isZeroPrefix(5) && groups[5] === 0xffff) {
+    const v4 = `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`;
+    return isBlockedIpv4(v4);
+  }
+  if (isZeroPrefix(6)) {
+    const v4 = `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`;
+    return isBlockedIpv4(v4);
+  }
+  // NAT64 64:ff9b::/96
+  if (groups[0] === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every((g) => g === 0)) {
+    const v4 = `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`;
+    return isBlockedIpv4(v4);
+  }
+  // Unique local fc00::/7
+  if ((groups[0] & 0xfe00) === 0xfc00) return true;
+  // Link-local fe80::/10
+  if ((groups[0] & 0xffc0) === 0xfe80) return true;
+  // Site-local fec0::/10 (deprecated)
+  if ((groups[0] & 0xffc0) === 0xfec0) return true;
+  // Multicast ff00::/8
+  if ((groups[0] & 0xff00) === 0xff00) return true;
+  // Documentation 2001:db8::/32
+  if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true;
+  // Discard 100::/64
+  if (groups[0] === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) return true;
+  // 6to4 2002::/16 embedding a private IPv4
+  if (groups[0] === 0x2002) {
+    const v4 = `${groups[1] >> 8}.${groups[1] & 0xff}.${groups[2] >> 8}.${groups[2] & 0xff}`;
+    return isBlockedIpv4(v4);
+  }
+  return false;
+}
+
+export function isBlockedIpAddress(ip: string): boolean {
+  const normalized = ip.trim();
+  if (net.isIPv4(normalized)) return isBlockedIpv4(normalized);
+  if (net.isIPv6(normalized)) return isBlockedIpv6(normalized);
+  return true; // unknown format -> fail closed
+}
+
+function hostMatchesPattern(hostname: string, pattern: string): boolean {
+  const normalized = pattern.toLowerCase().replace(/^\*\./, "").replace(/\.$/, "");
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  return host === normalized || host.endsWith(`.${normalized}`);
+}
+
+/**
+ * Validates a webhook URL against the SSRF policy without performing DNS
+ * resolution. Throws WebhookUrlError when the URL is not acceptable.
+ */
+export function validateWebhookUrlSyntax(
+  rawUrl: string,
+  policy: WebhookUrlPolicy = getDefaultWebhookUrlPolicy(),
+): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new WebhookUrlError("Webhook URL is not a valid URL");
+  }
+
+  const allowHttp = policy.allowHttp ?? false;
+  if (parsed.protocol !== "https:" && !(allowHttp && parsed.protocol === "http:")) {
+    throw new WebhookUrlError("Webhook URL must use HTTPS");
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new WebhookUrlError("Webhook URL must not contain embedded credentials");
+  }
+
+  const allowNonStandardPorts = policy.allowNonStandardPorts ?? false;
+  if (parsed.port) {
+    const port = Number(parsed.port);
+    const isStandard = parsed.protocol === "https:" ? port === 443 : port === 80;
+    if (!isStandard && !allowNonStandardPorts) {
+      throw new WebhookUrlError(`Webhook URL port ${port} is not allowed`);
+    }
+  }
+
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!hostname) {
+    throw new WebhookUrlError("Webhook URL must include a hostname");
+  }
+
+  // Literal IP addresses are checked directly.
+  if (net.isIP(hostname)) {
+    if (isBlockedIpAddress(hostname)) {
+      throw new WebhookUrlError(`Webhook URL targets a disallowed IP address: ${hostname}`);
+    }
+  } else {
+    const denied = [...DEFAULT_DENIED_HOSTNAMES, ...(policy.deniedHosts ?? [])];
+    if (denied.some((entry) => hostMatchesPattern(hostname, entry))) {
+      throw new WebhookUrlError(`Webhook URL targets a disallowed hostname: ${hostname}`);
+    }
+    if (DEFAULT_DENIED_SUFFIXES.some((suffix) => hostname.endsWith(suffix))) {
+      throw new WebhookUrlError(`Webhook URL targets a disallowed hostname: ${hostname}`);
+    }
+    if (hostname === "0.0.0.0" || hostname === "[::]") {
+      throw new WebhookUrlError("Webhook URL targets a disallowed hostname");
+    }
+  }
+
+  const allowedHosts = policy.allowedHosts ?? [];
+  if (allowedHosts.length > 0) {
+    const permitted = allowedHosts.some((entry) => hostMatchesPattern(hostname, entry));
+    if (!permitted) {
+      throw new WebhookUrlError(`Webhook URL host is not in the allow-list: ${hostname}`);
+    }
+  }
+
+  return parsed;
+}
+
+async function defaultResolveHost(hostname: string): Promise<string[]> {
+  const records = await dns.promises.lookup(hostname, { all: true, verbatim: true });
+  return records.map((record) => record.address);
+}
+
+/**
+ * Validates a webhook URL including DNS resolution of the destination host.
+ * Every resolved address must pass the IP policy, which prevents DNS
+ * rebinding to internal addresses. Returns the parsed URL and resolved IPs.
+ */
+export async function validateWebhookUrl(
+  rawUrl: string,
+  policy: WebhookUrlPolicy = getDefaultWebhookUrlPolicy(),
+): Promise<{ url: URL; addresses: string[] }> {
+  const parsed = validateWebhookUrlSyntax(rawUrl, policy);
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+
+  if (net.isIP(hostname)) {
+    return { url: parsed, addresses: [hostname] };
+  }
+
+  const resolver = policy.resolveHost ?? defaultResolveHost;
+  let addresses: string[];
+  try {
+    addresses = await resolver(hostname);
+  } catch (err) {
+    throw new WebhookUrlError(
+      `Webhook URL hostname could not be resolved: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (!addresses || addresses.length === 0) {
+    throw new WebhookUrlError("Webhook URL hostname resolved to no addresses");
+  }
+
+  for (const address of addresses) {
+    if (isBlockedIpAddress(address)) {
+      throw new WebhookUrlError(
+        `Webhook URL hostname ${hostname} resolved to a disallowed IP address: ${address}`,
+      );
+    }
+  }
+
+  return { url: parsed, addresses };
+}
+
+/**
+ * Convenience boolean check for route-level validation.
+ */
+export async function isAllowedWebhookUrl(
+  rawUrl: string,
+  policy: WebhookUrlPolicy = getDefaultWebhookUrlPolicy(),
+): Promise<boolean> {
+  try {
+    await validateWebhookUrl(rawUrl, policy);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface WebhookPayload {
   event: string;
@@ -137,16 +459,40 @@ export interface DeliveryOptions {
   backoffFactor?: number;
   fetchFn?: typeof fetch;
   sleepFn?: (ms: number) => Promise<void>;
-  /** Per-attempt fetch timeout in ms (AbortSignal). */
-  fetchTimeoutMs?: number;
-  /** Overall job timeout in ms across all attempts. */
-  jobTimeoutMs?: number;
-  /** Maximum response body bytes to read. */
+  /** SSRF policy overrides (defaults to environment configuration). */
+  urlPolicy?: WebhookUrlPolicy;
+  /** Per-attempt outbound request timeout in milliseconds. */
+  timeoutMs?: number;
+  /** Maximum response body size in bytes that will be read. */
   maxResponseBytes?: number;
-  /** Stable delivery id; generated if omitted. Reused across retries. */
-  deliveryId?: string;
-  /** Timestamp (unix seconds string) used in the signature; generated if omitted. */
-  timestamp?: string;
+  /** Maximum number of redirects followed (each re-validated). Defaults to 0. */
+  maxRedirects?: number;
+}
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024;
+const DEFAULT_MAX_REDIRECTS = 0;
+
+async function readBoundedBody(response: Response, maxBytes: number): Promise<void> {
+  if (!response.body) return;
+  const reader = response.body.getReader();
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value?.byteLength ?? 0;
+      if (total > maxBytes) {
+        throw new Error(`Webhook response exceeded ${maxBytes} bytes`);
+      }
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore cancel errors
+    }
+  }
 }
 
 const defaultSleep = (ms: number): Promise<void> =>
@@ -220,13 +566,10 @@ export async function deliverWebhookWithRetry(
   const backoffFactor = options.backoffFactor ?? 2;
   const fetcher = options.fetchFn ?? fetch;
   const sleeper = options.sleepFn ?? defaultSleep;
-  const fetchTimeoutMs = options.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
-  const jobTimeoutMs = options.jobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
+  const policy = options.urlPolicy ?? getDefaultWebhookUrlPolicy();
+  const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
-
-  const deliveryId = options.deliveryId ?? generateDeliveryId();
-  const timestamp = options.timestamp ?? String(Math.floor(Date.now() / 1000));
-  const signature = computeSignedWebhookSignature(timestamp, deliveryId, payload, secret);
+  const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
 
   const startedAt = Date.now();
   const jobDeadline = startedAt + jobTimeoutMs;
@@ -256,35 +599,60 @@ export async function deliverWebhookWithRetry(
     }
 
     try {
-      const response = await fetcher(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Signature-SHA256": signature,
-          "X-Webhook-Signature": signature,
-          "X-Webhook-Timestamp": timestamp,
-          "X-Webhook-Delivery-Id": deliveryId,
-          "X-Freelance-Event": event,
-          "X-Webhook-Event": event,
-          "User-Agent": "Stellar-Freelance-Webhooks/1.0",
-        },
-        body: payload,
-        signal: controller.signal,
-      });
+      // Re-validate (including DNS resolution) immediately before each attempt
+      // so DNS rebinding cannot redirect the request to an internal address.
+      let currentUrl = (await validateWebhookUrl(url, policy)).url.toString();
+      let redirects = 0;
 
-      lastStatus = response.status;
-      // Drain a bounded amount of the body so the connection can be released.
-      try {
-        await readBoundedBody(response, maxResponseBytes);
-      } catch {
-        /* ignore */
+      while (true) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        let response: Response;
+        try {
+          response = await fetcher(currentUrl, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Signature-SHA256": signature,
+              "X-Freelance-Event": event,
+              "User-Agent": "Stellar-Freelance-Webhooks/1.0",
+            },
+            body: payload,
+            redirect: "manual",
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers?.get?.("location");
+          if (!location) {
+            lastStatus = response.status;
+            lastError = `HTTP ${response.status} redirect without Location header`;
+            break;
+          }
+          if (redirects >= maxRedirects) {
+            lastStatus = response.status;
+            lastError = `Webhook redirect blocked (maxRedirects=${maxRedirects})`;
+            break;
+          }
+          const nextUrl = new URL(location, currentUrl).toString();
+          // Validate the redirect target against the same SSRF policy.
+          currentUrl = (await validateWebhookUrl(nextUrl, policy)).url.toString();
+          redirects++;
+          continue;
+        }
+
+        lastStatus = response.status;
+        if (response.ok) {
+          await readBoundedBody(response, maxResponseBytes);
+          return finish({ attempt, success: true, statusCode: response.status });
+        }
+
+        lastError = `HTTP ${response.status} ${response.statusText}`;
+        break;
       }
-
-      if (response.ok) {
-        return finish({ attempt, success: true, statusCode: response.status });
-      }
-
-      lastError = `HTTP ${response.status} ${response.statusText}`;
     } catch (err: unknown) {
       if (controller.signal.aborted) {
         lastError = `Webhook fetch timed out after ${attemptTimeout}ms`;
@@ -599,11 +967,10 @@ export async function processPendingWebhookDeliveries(
       {
         maxRetries: 1,
         fetchFn: options.fetchFn,
-        fetchTimeoutMs: options.fetchTimeoutMs,
-        jobTimeoutMs: options.jobTimeoutMs,
+        urlPolicy: options.urlPolicy,
+        timeoutMs: options.timeoutMs,
         maxResponseBytes: options.maxResponseBytes,
-        deliveryId,
-        timestamp,
+        maxRedirects: options.maxRedirects,
       },
     );
 
@@ -702,12 +1069,10 @@ export function startWebhookRetryWorker(
     maxAttempts?: number;
     initialDelayMs?: number;
     backoffFactor?: number;
-    fetchTimeoutMs?: number;
-    jobTimeoutMs?: number;
+    urlPolicy?: WebhookUrlPolicy;
+    timeoutMs?: number;
     maxResponseBytes?: number;
-    concurrency?: number;
-    leaseMs?: number;
-    workerId?: string;
+    maxRedirects?: number;
   } = {},
 ): WebhookWorkerHandle {
   const store = options.store ?? prisma;

@@ -46,6 +46,21 @@ function orDash(value: string | null | undefined): string {
 }
 
 /**
+ * A milestone is settled when it was paid out or when its funds were refunded
+ * to the client (escrow expiry / dispute-timeout refunds). Refunded milestones
+ * are no longer outstanding and must not be presented as payable.
+ */
+function isRefundedMilestone(milestone: {
+  status?: string | null;
+  refunded?: boolean | null;
+  refundedAmount?: string | null;
+}): boolean {
+  if (milestone.refunded) return true;
+  const status = (milestone.status ?? "").toLowerCase();
+  return status === "refunded" || status === "reclaimed";
+}
+
+/**
  * A single-file receipt: a header with the totals, the milestone breakdown, and
  * every indexed action with a link to its transaction.
  */
@@ -53,16 +68,24 @@ export function buildReceiptHtml(receipt: EscrowReceiptApi): string {
   const { job, totals } = receipt;
 
   const milestoneRows = receipt.milestones
-    .map(
-      (milestone) => `
+    .map((milestone) => {
+      const refunded = isRefundedMilestone(milestone);
+      const settledAmount = refunded
+        ? (milestone.refundedAmount ?? milestone.amount)
+        : milestone.amount;
+      const statusLabel = refunded ? "Refunded" : milestone.status;
+      const settledAt = refunded
+        ? (milestone.refundedAt ?? milestone.releasedAt)
+        : milestone.releasedAt;
+      return `
       <tr>
         <td>${milestone.index + 1}</td>
         <td>${orDash(milestone.description)}</td>
-        <td class="num">${escapeHtml(milestone.amount)} ${escapeHtml(job.asset)}</td>
-        <td>${escapeHtml(milestone.status)}</td>
-        <td>${milestone.releasedAt ? escapeHtml(formatDateTime(milestone.releasedAt)) : "—"}</td>
-      </tr>`,
-    )
+        <td class="num">${escapeHtml(settledAmount)} ${escapeHtml(job.asset)}</td>
+        <td>${escapeHtml(statusLabel)}</td>
+        <td>${settledAt ? escapeHtml(formatDateTime(settledAt)) : "—"}</td>
+      </tr>`;
+    })
     .join("");
 
   const eventRows = receipt.events
@@ -113,6 +136,7 @@ export function buildReceiptHtml(receipt: EscrowReceiptApi): string {
   <dt>Freelancer</dt><dd>${party(job.freelancer)}</dd>
   <dt>Total</dt><dd>${escapeHtml(job.totalAmount)} ${escapeHtml(job.asset)}</dd>
   <dt>Released</dt><dd>${escapeHtml(totals.released)} ${escapeHtml(job.asset)}</dd>
+  <dt>Refunded</dt><dd>${escapeHtml(totals.refunded ?? "0")} ${escapeHtml(job.asset)}</dd>
   <dt>Outstanding</dt><dd>${escapeHtml(totals.outstanding)} ${escapeHtml(job.asset)}</dd>
   <dt>Created</dt><dd>${escapeHtml(formatDateTime(job.createdAt))}</dd>
 </dl>
@@ -120,7 +144,7 @@ export function buildReceiptHtml(receipt: EscrowReceiptApi): string {
 <h2>Milestones</h2>
 <table>
   <thead>
-    <tr><th>#</th><th>Description</th><th>Amount</th><th>Status</th><th>Released</th></tr>
+    <tr><th>#</th><th>Description</th><th>Amount</th><th>Status</th><th>Settled</th></tr>
   </thead>
   <tbody>${milestoneRows}
   </tbody>

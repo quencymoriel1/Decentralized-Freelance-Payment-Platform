@@ -17,6 +17,17 @@
 export const API_BASE_URL = import.meta.env.VITE_API_URL ?? "http://localhost:3000";
 
 import { instrumentedFetch } from "./webVitals";
+import {
+  ApiError,
+  apiErrorFromUnknown,
+  errorMessageFromPayload,
+  parseApiError,
+  type ApiErrorDetail,
+  type ApiErrorPayload,
+} from "./apiError";
+
+export { ApiError };
+export type { ApiErrorDetail, ApiErrorPayload };
 
 /**
  * How long a token from `authenticate` is reused.
@@ -228,6 +239,29 @@ function withBearer(headers: HeadersInit | undefined, token: string): HeadersIni
   };
 }
 
+/** Fetch wrapper that turns network/timeout/abort failures into ApiError. */
+async function apiFetch(url: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await instrumentedFetch(url, init);
+  } catch (error) {
+    throw apiErrorFromUnknown(error);
+  }
+}
+
+/** Authenticated fetch wrapper: 401 recovery plus ApiError normalization. */
+async function apiFetchWithAuth(
+  address: string | undefined,
+  url: string,
+  init: RequestInit,
+  token?: string,
+): Promise<Response> {
+  try {
+    return await fetchWithAuth(address, url, init, token);
+  } catch (error) {
+    throw apiErrorFromUnknown(error);
+  }
+}
+
 /**
  * Wrap an authenticated fetch so a 401 pauses the request, asks the app to
  * re-authenticate, and then retries it with the fresh token.
@@ -244,7 +278,7 @@ async function fetchWithAuth(
   init: RequestInit,
   _token?: string,
 ): Promise<Response> {
-  const res = await instrumentedFetch(url, init);
+  const res = await apiFetch(url, init);
   if (res.status !== 401) return res;
 
   clearAuthToken(address);
@@ -254,7 +288,7 @@ async function fetchWithAuth(
   }
 
   const retry = async (freshToken: string) =>
-    instrumentedFetch(url, {
+    apiFetch(url, {
       ...init,
       headers: withBearer(init.headers, freshToken),
     });
@@ -295,37 +329,9 @@ async function fetchWithAuth(
   });
 }
 
-export interface ApiErrorDetail {
-  field: string;
-  issue: string;
-}
-
-export interface ApiErrorPayload {
-  code?: string;
-  message?: string;
-  details?: ApiErrorDetail[];
-}
-
 /** Extracts a user-facing error message from standardized error envelopes or legacy errors. */
 export function extractErrorMessage(errorData: unknown, fallback: string): string {
-  if (!errorData || typeof errorData !== "object") return fallback;
-  const anyData = errorData as Record<string, unknown>;
-  const err = anyData.error ?? anyData.message;
-  if (typeof err === "string" && err.trim().length > 0) return err;
-  if (typeof err === "object" && err !== null) {
-    const errorObj = err as ApiErrorPayload;
-    if (typeof errorObj.message === "string" && errorObj.message.trim().length > 0) {
-      if (Array.isArray(errorObj.details) && errorObj.details.length > 0) {
-        const issues = errorObj.details
-          .map((d) => (d.field ? `${d.field}: ${d.issue}` : d.issue))
-          .filter(Boolean)
-          .join(", ");
-        if (issues) return `${errorObj.message}: ${issues}`;
-      }
-      return errorObj.message;
-    }
-  }
-  return fallback;
+  return errorMessageFromPayload(errorData, fallback);
 }
 
 export interface JobListQuery {
@@ -466,10 +472,10 @@ export async function fetchJobsPage(
   query: JobListQuery = {},
   signal?: AbortSignal,
 ): Promise<JobsPage> {
-  const res = await instrumentedFetch(`${API_BASE_URL}/api/jobs${buildJobsQuery(query)}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/jobs${buildJobsQuery(query)}`, {
     signal,
   });
-  if (!res.ok) throw new Error(`Could not load jobs (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load jobs (HTTP ${res.status})`);
   const body = (await res.json()) as JobsPage | JobApi[];
   if (Array.isArray(body)) {
     const limit = query.limit ?? body.length;
@@ -497,8 +503,8 @@ export async function fetchJobs(
 
 /** Fetch a single job by id (used for milestone deliverables, issue #65). */
 export async function fetchJob(id: string): Promise<JobApi> {
-  const res = await instrumentedFetch(`${API_BASE_URL}/api/jobs/${encodeURIComponent(id)}`);
-  if (!res.ok) throw new Error(`Could not load job (HTTP ${res.status})`);
+  const res = await apiFetch(`${API_BASE_URL}/api/jobs/${encodeURIComponent(id)}`);
+  if (!res.ok) throw await parseApiError(res, `Could not load job (HTTP ${res.status})`);
   return (await res.json()) as JobApi;
 }
 
@@ -511,24 +517,24 @@ export async function fetchJobByEscrow(
   escrowId: string | number | bigint,
   signal?: AbortSignal,
 ): Promise<JobApi | null> {
-  const res = await instrumentedFetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/api/jobs/by-escrow/${encodeURIComponent(escrowId.toString())}`,
     { signal },
   );
   if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`Could not load job by escrow (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load job by escrow (HTTP ${res.status})`);
   return (await res.json()) as JobApi;
 }
 
 /** Fetch the proposals submitted for a job (issue #63). */
 export async function fetchProposals(jobId: string, token: string): Promise<ProposalApi[]> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/proposals`,
     { headers: { Authorization: `Bearer ${token}` } },
     token,
   );
-  if (!res.ok) throw new Error(`Could not load proposals (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load proposals (HTTP ${res.status})`);
   return (await res.json()) as ProposalApi[];
 }
 
@@ -538,7 +544,7 @@ export async function submitProposal(
   input: { coverLetter?: string; proposedRate?: string | number },
   token: string,
 ): Promise<ProposalApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/proposals`,
     {
@@ -551,10 +557,7 @@ export async function submitProposal(
     },
     token,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(extractErrorMessage(errorData, `Could not submit proposal (HTTP ${res.status})`));
-  }
+  if (!res.ok) throw await parseApiError(res, `Could not submit proposal (HTTP ${res.status})`);
   return (await res.json()) as ProposalApi;
 }
 
@@ -564,7 +567,7 @@ export async function assignFreelancer(
   freelancerAddress: string,
   token: string,
 ): Promise<JobApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/assign`,
     {
@@ -577,10 +580,7 @@ export async function assignFreelancer(
     },
     token,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(extractErrorMessage(errorData, `Could not assign freelancer (HTTP ${res.status})`));
-  }
+  if (!res.ok) throw await parseApiError(res, `Could not assign freelancer (HTTP ${res.status})`);
   return (await res.json()) as JobApi;
 }
 
@@ -591,7 +591,7 @@ export async function assignFreelancer(
  * row, so a retry after a dropped response settles without a special case here.
  */
 export async function cancelJob(jobId: string, token: string): Promise<JobApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/cancel`,
     {
@@ -600,10 +600,7 @@ export async function cancelJob(jobId: string, token: string): Promise<JobApi> {
     },
     token,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(extractErrorMessage(errorData, `Could not cancel the job (HTTP ${res.status})`));
-  }
+  if (!res.ok) throw await parseApiError(res, `Could not cancel the job (HTTP ${res.status})`);
   return (await res.json()) as JobApi;
 }
 
@@ -650,11 +647,11 @@ export async function fetchRatingsReceived(
   address: string,
   signal?: AbortSignal,
 ): Promise<ReceivedRatingApi[]> {
-  const res = await instrumentedFetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/api/reputation/${encodeURIComponent(address)}/ratings`,
     { signal },
   );
-  if (!res.ok) throw new Error(`Could not load ratings (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load ratings (HTTP ${res.status})`);
   return (await res.json()) as ReceivedRatingApi[];
 }
 
@@ -692,11 +689,11 @@ export async function fetchTransactions(
   limit = 20,
   signal?: AbortSignal,
 ): Promise<TransactionHistoryApi> {
-  const res = await instrumentedFetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/api/users/${encodeURIComponent(address)}/transactions?page=${page}&limit=${limit}`,
     { signal },
   );
-  if (!res.ok) throw new Error(`Could not load transactions (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load transactions (HTTP ${res.status})`);
   return (await res.json()) as TransactionHistoryApi;
 }
 
@@ -727,11 +724,11 @@ export async function fetchReminders(
   address: string,
   signal?: AbortSignal,
 ): Promise<ReminderApi[]> {
-  const res = await instrumentedFetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/api/users/${encodeURIComponent(address)}/reminders`,
     { signal },
   );
-  if (!res.ok) throw new Error(`Could not load reminders (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load reminders (HTTP ${res.status})`);
   return (await res.json()) as ReminderApi[];
 }
 
@@ -787,11 +784,11 @@ export async function fetchReceipt(
   escrowId: string | number | bigint,
   signal?: AbortSignal,
 ): Promise<EscrowReceiptApi> {
-  const res = await instrumentedFetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/api/escrow/${encodeURIComponent(String(escrowId))}/receipt`,
     { signal },
   );
-  if (!res.ok) throw new Error(`Could not load the receipt (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load the receipt (HTTP ${res.status})`);
   return (await res.json()) as EscrowReceiptApi;
 }
 
@@ -830,19 +827,19 @@ export interface CreateJobInput {
  * with the component it already uses for every other row.
  */
 export async function fetchSavedJobs(token: string): Promise<JobApi[]> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/saved`,
     { headers: { Authorization: `Bearer ${token}` } },
     token,
   );
-  if (!res.ok) throw new Error(`Could not load saved jobs (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load saved jobs (HTTP ${res.status})`);
   return (await res.json()) as JobApi[];
 }
 
 /** Bookmark a job. Idempotent on the server, so a double click is harmless. */
 export async function saveJob(jobId: string, token: string): Promise<void> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/save`,
     {
@@ -851,12 +848,12 @@ export async function saveJob(jobId: string, token: string): Promise<void> {
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not save the job (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not save the job (HTTP ${res.status})`);
 }
 
 /** Remove a bookmark. Unsaving one that was never saved is not an error. */
 export async function unsaveJob(jobId: string, token: string): Promise<void> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/save`,
     {
@@ -865,7 +862,7 @@ export async function unsaveJob(jobId: string, token: string): Promise<void> {
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not remove the bookmark (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not remove the bookmark (HTTP ${res.status})`);
 }
 
 /**
@@ -892,21 +889,26 @@ export async function authenticate(
 
   const epoch = authEpoch;
   const challenge = (async () => {
-    const challengeRes = await instrumentedFetch(
+    const challengeRes = await apiFetch(
       `${API_BASE_URL}/api/users/challenge?address=${encodeURIComponent(address)}`,
     );
     if (!challengeRes.ok) {
-      throw new Error(`Could not get an auth challenge (HTTP ${challengeRes.status})`);
+      throw await parseApiError(
+        challengeRes,
+        `Could not get an auth challenge (HTTP ${challengeRes.status})`,
+      );
     }
     const { nonce } = (await challengeRes.json()) as { nonce: string };
 
     const signature = await signMessage(nonce);
-    const authRes = await instrumentedFetch(`${API_BASE_URL}/api/users/auth`, {
+    const authRes = await apiFetch(`${API_BASE_URL}/api/users/auth`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ address, signature, nonce }),
     });
-    if (!authRes.ok) throw new Error(`Authentication failed (HTTP ${authRes.status})`);
+    if (!authRes.ok) {
+      throw await parseApiError(authRes, `Authentication failed (HTTP ${authRes.status})`);
+    }
     const { token } = (await authRes.json()) as { token: string };
     if (epoch !== authEpoch) {
       throw new Error("Authentication was cancelled because the session was cleared.");
@@ -926,11 +928,11 @@ export async function authenticate(
 
 /** Revoke one bearer token on the backend (POST /api/users/logout). */
 export async function logout(token: string): Promise<void> {
-  const res = await instrumentedFetch(`${API_BASE_URL}/api/users/logout`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/users/logout`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}` },
   });
-  if (!res.ok) throw new Error(`Could not log out (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not log out (HTTP ${res.status})`);
 }
 
 /**
@@ -977,7 +979,7 @@ export async function createJob(
   token: string,
   idempotencyKey?: string,
 ): Promise<JobApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs`,
     {
@@ -991,7 +993,7 @@ export async function createJob(
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not save the job (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not save the job (HTTP ${res.status})`);
   return (await res.json()) as JobApi;
 }
 
@@ -1001,7 +1003,7 @@ export async function linkEscrowId(
   escrowId: number,
   token: string,
 ): Promise<void> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/escrow/sync/${jobId}`,
     {
@@ -1014,7 +1016,7 @@ export async function linkEscrowId(
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not link the escrow (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not link the escrow (HTTP ${res.status})`);
 }
 
 export interface SubmitRatingInput {
@@ -1049,7 +1051,7 @@ export async function submitRating(
   input: SubmitRatingInput,
   token: string,
 ): Promise<{ rating: SubmittedRating; xdr: string }> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/reputation`,
     {
@@ -1062,7 +1064,7 @@ export async function submitRating(
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not record the rating (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not record the rating (HTTP ${res.status})`);
   return (await res.json()) as { rating: SubmittedRating; xdr: string };
 }
 
@@ -1098,7 +1100,7 @@ export async function createDispute(
   input: { jobId: string; reason: string; txHash?: string },
   token: string,
 ): Promise<{ dispute: DisputeApi; xdr: string | null }> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/disputes`,
     {
@@ -1111,12 +1113,7 @@ export async function createDispute(
     },
     token,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(
-      extractErrorMessage(errorData, `Could not record the dispute (HTTP ${res.status})`),
-    );
-  }
+  if (!res.ok) throw await parseApiError(res, `Could not record the dispute (HTTP ${res.status})`);
   return (await res.json()) as { dispute: DisputeApi; xdr: string | null };
 }
 
@@ -1134,7 +1131,7 @@ export async function linkDisputeId(
   token: string,
   txHash?: string,
 ): Promise<DisputeApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/disputes/${disputeId}/sync`,
     {
@@ -1150,12 +1147,7 @@ export async function linkDisputeId(
     },
     token,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(
-      extractErrorMessage(errorData, `Could not record the dispute id (HTTP ${res.status})`),
-    );
-  }
+  if (!res.ok) throw await parseApiError(res, `Could not record the dispute id (HTTP ${res.status})`);
   return (await res.json()) as DisputeApi;
 }
 
@@ -1176,7 +1168,7 @@ export async function requestDisputeResolve(
   input: ResolveDisputeInput,
   token: string,
 ): Promise<{ xdr: string }> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/resolve`,
     {
@@ -1189,12 +1181,7 @@ export async function requestDisputeResolve(
     },
     token,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(
-      extractErrorMessage(errorData, `Could not prepare dispute resolution (HTTP ${res.status})`),
-    );
-  }
+  if (!res.ok) throw await parseApiError(res, `Could not prepare dispute resolution (HTTP ${res.status})`);
   return (await res.json()) as { xdr: string };
 }
 
@@ -1217,7 +1204,7 @@ export async function reconcileDispute(
   onChainId: string;
   verifiedAt: string;
 }> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/disputes/reconcile`,
     {
@@ -1230,12 +1217,7 @@ export async function reconcileDispute(
     },
     token,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(
-      extractErrorMessage(errorData, `Could not recover the dispute (HTTP ${res.status})`),
-    );
-  }
+  if (!res.ok) throw await parseApiError(res, `Could not recover the dispute (HTTP ${res.status})`);
   return (await res.json()) as {
     dispute: DisputeApi;
     reconciled: boolean;
@@ -1313,7 +1295,7 @@ export async function fetchDisputeEvidence(
   if (options.cursor) params.set("cursor", options.cursor);
   if (options.limit !== undefined) params.set("limit", String(options.limit));
   const query = params.toString();
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/evidence${
       query ? `?${query}` : ""
@@ -1321,12 +1303,7 @@ export async function fetchDisputeEvidence(
     { headers: { Authorization: `Bearer ${token}` } },
     token,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(
-      extractErrorMessage(errorData, `Could not load dispute evidence (HTTP ${res.status})`),
-    );
-  }
+  if (!res.ok) throw await parseApiError(res, `Could not load dispute evidence (HTTP ${res.status})`);
   return (await res.json()) as DisputeEvidencePage;
 }
 
@@ -1336,7 +1313,7 @@ export async function fetchDisputeEvidenceContent(
   evidenceId: string,
   token: string,
 ): Promise<Blob> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/evidence/${encodeURIComponent(
       evidenceId,
@@ -1345,7 +1322,7 @@ export async function fetchDisputeEvidenceContent(
     token,
   );
   if (!res.ok) {
-    throw new Error(`Could not load attachment content (HTTP ${res.status})`);
+    throw await parseApiError(res, `Could not load attachment content (HTTP ${res.status})`);
   }
   return res.blob();
 }
@@ -1356,7 +1333,7 @@ export async function addDisputeEvidence(
   input: AddDisputeEvidenceInput,
   token: string,
 ): Promise<DisputeEvidenceMutation> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/evidence`,
     {
@@ -1369,10 +1346,7 @@ export async function addDisputeEvidence(
     },
     token,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(extractErrorMessage(errorData, `Could not add dispute evidence (HTTP ${res.status})`));
-  }
+  if (!res.ok) throw await parseApiError(res, `Could not add dispute evidence (HTTP ${res.status})`);
   return (await res.json()) as DisputeEvidenceMutation;
 }
 
@@ -1406,15 +1380,10 @@ export interface DisputeApprovalsApi {
 export async function fetchDisputeApprovals(
   disputeId: string,
 ): Promise<DisputeApprovalsApi> {
-  const res = await fetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/approvals`,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(
-      extractErrorMessage(errorData, `Could not load dispute approvals (HTTP ${res.status})`),
-    );
-  }
+  if (!res.ok) throw await parseApiError(res, `Could not load dispute approvals (HTTP ${res.status})`);
   return (await res.json()) as DisputeApprovalsApi;
 }
 
@@ -1426,13 +1395,8 @@ export interface DisputeEconomicsApi {
 
 /** Admin-configured dispute bond and per-address active-dispute limit. */
 export async function fetchDisputeEconomics(): Promise<DisputeEconomicsApi> {
-  const res = await fetch(`${API_BASE_URL}/api/disputes/economics`);
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(
-      extractErrorMessage(errorData, `Could not load dispute economics (HTTP ${res.status})`),
-    );
-  }
+  const res = await apiFetch(`${API_BASE_URL}/api/disputes/economics`);
+  if (!res.ok) throw await parseApiError(res, `Could not load dispute economics (HTTP ${res.status})`);
   return (await res.json()) as DisputeEconomicsApi;
 }
 
@@ -1462,7 +1426,7 @@ export async function fetchNotifications(
   unreadOnly = false,
   signal?: AbortSignal,
 ): Promise<NotificationsResponse> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/notifications${unreadOnly ? "?unread=true" : ""}`,
     {
@@ -1471,7 +1435,7 @@ export async function fetchNotifications(
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not load notifications (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load notifications (HTTP ${res.status})`);
   return (await res.json()) as NotificationsResponse;
 }
 
@@ -1480,7 +1444,7 @@ export async function markNotificationRead(
   token: string,
   notificationId: string,
 ): Promise<NotificationApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/notifications/${notificationId}/read`,
     {
@@ -1489,13 +1453,13 @@ export async function markNotificationRead(
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not mark notification as read (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not mark notification as read (HTTP ${res.status})`);
   return (await res.json()) as NotificationApi;
 }
 
 /** Mark all notifications for the user as read. */
 export async function markAllNotificationsRead(token: string): Promise<void> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/notifications/read-all`,
     {
@@ -1504,7 +1468,7 @@ export async function markAllNotificationsRead(token: string): Promise<void> {
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not mark all notifications as read (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not mark all notifications as read (HTTP ${res.status})`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1556,11 +1520,11 @@ export async function fetchFreelancers(
   query: FreelancerListQuery = {},
   signal?: AbortSignal,
 ): Promise<FreelancersResponse> {
-  const res = await instrumentedFetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/api/users/freelancers${buildFreelancersQuery(query)}`,
     { signal },
   );
-  if (!res.ok) throw new Error(`Could not load freelancers (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load freelancers (HTTP ${res.status})`);
   const data = await res.json();
   if (Array.isArray(data)) {
     return {
@@ -1605,13 +1569,13 @@ export interface UnreadCounts {
  * third party gets a 403 from the API.
  */
 export async function fetchMessages(jobId: string, token: string): Promise<MessageApi[]> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/messages/${encodeURIComponent(jobId)}`,
     { headers: { Authorization: `Bearer ${token}` } },
     token,
   );
-  if (!res.ok) throw new Error(`Could not load the conversation (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load the conversation (HTTP ${res.status})`);
   return (await res.json()) as MessageApi[];
 }
 
@@ -1621,7 +1585,7 @@ export async function sendMessage(
   body: string,
   token: string,
 ): Promise<MessageApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/messages/${encodeURIComponent(jobId)}`,
     {
@@ -1634,19 +1598,19 @@ export async function sendMessage(
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not send the message (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not send the message (HTTP ${res.status})`);
   return (await res.json()) as MessageApi;
 }
 
 /** Mark the other party's messages in this job read; returns how many changed. */
 export async function markMessagesRead(jobId: string, token: string): Promise<number> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/messages/${encodeURIComponent(jobId)}/read`,
     { method: "POST", headers: { Authorization: `Bearer ${token}` } },
     token,
   );
-  if (!res.ok) throw new Error(`Could not update read state (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not update read state (HTTP ${res.status})`);
   const { markedRead } = (await res.json()) as { markedRead: number };
   return markedRead;
 }
@@ -1659,7 +1623,7 @@ export async function fetchStreamTicket(
   jobId: string,
   token: string,
 ): Promise<{ ticket: string; expiresInSeconds: number }> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/messages/${encodeURIComponent(jobId)}/stream-ticket`,
     {
@@ -1668,7 +1632,7 @@ export async function fetchStreamTicket(
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not open the message stream (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not open the message stream (HTTP ${res.status})`);
   return (await res.json()) as { ticket: string; expiresInSeconds: number };
 }
 
@@ -1684,13 +1648,13 @@ export function buildMessageStreamUrl(
 
 /** Total unread messages, plus one count per job, for the authenticated user. */
 export async function fetchUnreadCounts(token: string): Promise<UnreadCounts> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/messages/unread`,
     { headers: { Authorization: `Bearer ${token}` } },
     token,
   );
-  if (!res.ok) throw new Error(`Could not load unread counts (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load unread counts (HTTP ${res.status})`);
   return (await res.json()) as UnreadCounts;
 }
 
@@ -1710,7 +1674,7 @@ export async function uploadDeliverable(
   },
   token: string,
 ): Promise<DeliverableApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/milestones/${encodeURIComponent(milestoneId)}/deliverables`,
     {
@@ -1723,10 +1687,7 @@ export async function uploadDeliverable(
     },
     token,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(extractErrorMessage(errorData, `Could not upload deliverable (HTTP ${res.status})`));
-  }
+  if (!res.ok) throw await parseApiError(res, `Could not upload deliverable (HTTP ${res.status})`);
   return (await res.json()) as DeliverableApi;
 }
 
@@ -1743,7 +1704,7 @@ export async function uploadJobMilestoneDeliverable(
   },
   token: string,
 ): Promise<DeliverableApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/milestones/${milestoneIndex}/deliverables`,
     {
@@ -1756,10 +1717,7 @@ export async function uploadJobMilestoneDeliverable(
     },
     token,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(extractErrorMessage(errorData, `Could not upload deliverable (HTTP ${res.status})`));
-  }
+  if (!res.ok) throw await parseApiError(res, `Could not upload deliverable (HTTP ${res.status})`);
   return (await res.json()) as DeliverableApi;
 }
 
@@ -1768,13 +1726,13 @@ export async function fetchMilestoneDeliverables(
   milestoneId: string,
   token: string,
 ): Promise<DeliverableApi[]> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/milestones/${encodeURIComponent(milestoneId)}/deliverables`,
     { headers: { Authorization: `Bearer ${token}` } },
     token,
   );
-  if (!res.ok) throw new Error(`Could not load deliverables (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load deliverables (HTTP ${res.status})`);
   return (await res.json()) as DeliverableApi[];
 }
 
@@ -1784,13 +1742,13 @@ export async function fetchJobMilestoneDeliverables(
   milestoneIndex: number,
   token: string,
 ): Promise<DeliverableApi[]> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/milestones/${milestoneIndex}/deliverables`,
     { headers: { Authorization: `Bearer ${token}` } },
     token,
   );
-  if (!res.ok) throw new Error(`Could not load deliverables (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load deliverables (HTTP ${res.status})`);
   return (await res.json()) as DeliverableApi[];
 }
 
@@ -1823,9 +1781,9 @@ export async function fetchUserProfile(
   address: string,
   signal?: AbortSignal,
 ): Promise<UserProfileApi | null> {
-  const res = await instrumentedFetch(`${API_BASE_URL}/api/users/${encodeURIComponent(address)}`, { signal });
+  const res = await apiFetch(`${API_BASE_URL}/api/users/${encodeURIComponent(address)}`, { signal });
   if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`Could not fetch user profile (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not fetch user profile (HTTP ${res.status})`);
   return (await res.json()) as UserProfileApi;
 }
 
@@ -1834,7 +1792,7 @@ export async function updateUserProfile(
   input: UpdateUserProfileInput,
   token: string,
 ): Promise<UserProfileApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/users/me`,
     {
@@ -1847,7 +1805,7 @@ export async function updateUserProfile(
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not update profile (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not update profile (HTTP ${res.status})`);
   return (await res.json()) as UserProfileApi;
 }
 
@@ -1857,7 +1815,7 @@ export async function verifyJob(
   data: { isVerified: boolean; verificationSource?: string | null },
   token: string,
 ): Promise<JobApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/verify`,
     {
@@ -1870,7 +1828,7 @@ export async function verifyJob(
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not update verification status (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not update verification status (HTTP ${res.status})`);
   return (await res.json()) as JobApi;
 }
 

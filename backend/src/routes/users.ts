@@ -107,14 +107,26 @@ usersRouter.post("/auth", idempotency(), validate(authSchema), async (req, res, 
     // A first login adds a row the public directory lists.
     invalidateFreelancerDirectory();
 
-    // Create a new session for token revocation tracking (issue #172)
+    // Create a new session for token revocation tracking (issue #172, #486).
+    // The token version is monotonically increasing per user: it is derived from
+    // the highest version ever issued for the user (including revoked rows), so
+    // a token issued after logout can never collide with a revoked token's
+    // version and the session row is uniquely bound to the issued JWT.
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
-    const session = await prisma.userSession.create({
-      data: {
-        userId: user.id,
-        tokenVersion: 0,
-        expiresAt,
-      },
+    const session = await prisma.$transaction(async (tx) => {
+      const latest = await tx.userSession.findFirst({
+        where: { userId: user.id },
+        orderBy: { tokenVersion: "desc" },
+        select: { tokenVersion: true },
+      });
+      const nextVersion = (latest?.tokenVersion ?? -1) + 1;
+      return tx.userSession.create({
+        data: {
+          userId: user.id,
+          tokenVersion: nextVersion,
+          expiresAt,
+        },
+      });
     });
 
     const token = await new SignJWT({ sub: address, v: session.tokenVersion })
@@ -381,9 +393,10 @@ usersRouter.get("/:address/transactions", async (req, res, next) => {
 // `REMINDER_HORIZON_HOURS`). Derived on read rather than stored, so a reminder
 // cannot go stale and a released milestone stops reminding immediately.
 //
-// Email delivery is not implemented — `User` has no email address — so this is
-// the only channel; `/api/users/:address/reminders` is where a mailer would
-// read from (see lib/reminders.ts).
+// Reminder email delivery is not wired yet (transactional emails use the
+// verified `User.email` + opt-in preferences via lib/notifications.ts), so this
+// endpoint is the only channel; `/api/users/:address/reminders` is where a
+// reminder mailer would read from (see lib/reminders.ts).
 usersRouter.get("/:address/reminders", async (req, res, next) => {
   try {
     const address = req.params.address;
@@ -552,7 +565,15 @@ usersRouter.delete("/me", requireAuth, async (_req, res, next) => {
     // 2. Delete personal unassociated off-chain drafts and user alerts
     await prisma.savedJob.deleteMany({ where: { userId: user.id } });
     await prisma.notification.deleteMany({ where: { userId: user.id } });
-    await prisma.userSession.deleteMany({ where: { userId: user.id } });
+
+    // Revoke every previously issued JWT permanently (issue #486). Session rows
+    // are kept (not deleted) with their versions bumped so that any token issued
+    // before erasure carries a lower version and is rejected, and a later login
+    // continues from the highest version rather than reusing a revoked one.
+    await prisma.userSession.updateMany({
+      where: { userId: user.id },
+      data: { tokenVersion: { increment: 1 }, expiresAt: new Date(0) },
+    });
 
     // Clean up unassociated off-chain draft jobs (never funded and no assigned freelancer)
     const draftJobs = await prisma.job.findMany({
@@ -725,7 +746,9 @@ usersRouter.post("/logout", requireAuth, async (req, res, next) => {
     });
     if (!user) throw new AppError(404, "User not found");
 
-    // Increment token version for all sessions, invalidating previous tokens
+    // Increment token version for all sessions, invalidating previous tokens.
+    // Rows are retained so the monotonic version sequence is preserved and a
+    // revoked token can never be revived by a later login (issue #486).
     await prisma.userSession.updateMany({
       where: { userId: user.id },
       data: { tokenVersion: { increment: 1 } },

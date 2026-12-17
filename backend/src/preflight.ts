@@ -3,6 +3,7 @@ import { formatConfigErrors, parseConfig } from "./lib/configSchema";
 import {
   compareContractIds,
   describeFreshness,
+  expectedContractSettingsFromConfig,
   loadDeploymentRecord,
   resolveDeploymentsFile,
   verifyContractConfigurationSync,
@@ -45,9 +46,7 @@ async function main(): Promise<number> {
 
   if (process.argv.includes("--on-chain")) {
     const sync = await verifyContractConfigurationSync({
-      escrowContractId: config.ESCROW_CONTRACT_ID,
-      disputeContractId: config.DISPUTE_CONTRACT_ID,
-      arbitratorAddresses: config.ARBITRATOR_ADDRESSES,
+      ...expectedContractSettingsFromConfig(config, record),
       log: (message) => console.error(message),
     });
     if (sync.status === "drifted") {

@@ -39,6 +39,7 @@ fn milestones(env: &Env, amounts: &[i128]) -> Vec<Milestone> {
             amount: *a,
             released: false,
             released_amount: 0,
+            refunded_amount: 0,
             deadline: 0,
         });
     }
@@ -53,6 +54,7 @@ fn milestones_with_deadlines(env: &Env, entries: &[(i128, u64)]) -> Vec<Mileston
             amount: *amount,
             released: false,
             released_amount: 0,
+            refunded_amount: 0,
             deadline: *deadline,
         });
     }
@@ -1094,10 +1096,120 @@ fn reclaim_expired_after_partial_release_refunds_only_unreleased_stroops() {
     assert_eq!(f.balance(&f.escrow), 0);
     assert_eq!(f.c().get(&id).status, EscrowStatus::Refunded);
 
+    // Milestone-level settlement reflects the refund: the partially paid
+    // milestone keeps its 150 paid and records the 250 refunded, while the
+    // untouched milestone records its full 600 refunded.
+    let data = f.c().get(&id);
+    let m0 = data.milestones.get(0).unwrap();
+    assert!(m0.released, "refunded milestone is settled");
+    assert_eq!(m0.released_amount, 150, "already-paid portion is preserved");
+    assert_eq!(m0.refunded_amount, 250, "unreleased remainder was refunded");
+    let m1 = data.milestones.get(1).unwrap();
+    assert!(m1.released, "refunded milestone is settled");
+    assert_eq!(m1.released_amount, 0);
+    assert_eq!(m1.refunded_amount, 600);
+
+    // The terminal refund event carries per-milestone settlement data.
+    let ev = event_data(&f.env, "refunded");
+    let refunded_total: i128 = field(&f.env, &ev, "amount");
+    assert_eq!(refunded_total, 850);
+    let refunded_m0: i128 = field(&f.env, &ev, "milestone_0_refunded");
+    let refunded_m1: i128 = field(&f.env, &ev, "milestone_1_refunded");
+    assert_eq!(refunded_m0, 250);
+    assert_eq!(refunded_m1, 600);
+
     // Second reclaim is rejected
     let res = f.c().try_reclaim_expired(&id);
     assert!(matches!(res, Err(Ok(EscrowError::InvalidStatus))));
+
+    // No milestone can be released or reclaimed after the terminal refund.
+    let res = f.c().try_release_milestone(&id, &0);
+    assert!(matches!(res, Err(Ok(EscrowError::InvalidStatus))));
+    let res = f.c().try_release_partial(&id, &0, &1);
+    assert!(matches!(res, Err(Ok(EscrowError::InvalidStatus))));
+    let res = f.c().try_reclaim_milestone(&id, &0);
+    assert!(matches!(res, Err(Ok(EscrowError::InvalidStatus))));
 }
+
+#[test]
+fn reclaim_expired_marks_all_unreleased_milestones_refunded() {
+    let f = fixture();
+    let id = f.funded(&[300, 700]);
+
+    f.env.ledger().set_timestamp(10_001);
+    f.c().reclaim_expired(&id);
+
+    assert_eq!(f.balance(&f.client), 10_000);
+    assert_eq!(f.balance(&f.escrow), 0);
+    assert_eq!(f.c().get(&id).status, EscrowStatus::Refunded);
+
+    let data = f.c().get(&id);
+    for i in 0..2u32 {
+        let m = data.milestones.get(i).unwrap();
+        assert!(m.released, "milestone {i} must be marked settled");
+        assert_eq!(m.released_amount, 0);
+        assert_eq!(m.refunded_amount, m.amount);
+    }
+
+    let ev = event_data(&f.env, "refunded");
+    let refunded_total: i128 = field(&f.env, &ev, "amount");
+    assert_eq!(refunded_total, 1_000);
+    let refunded_m0: i128 = field(&f.env, &ev, "milestone_0_refunded");
+    let refunded_m1: i128 = field(&f.env, &ev, "milestone_1_refunded");
+    assert_eq!(refunded_m0, 300);
+    assert_eq!(refunded_m1, 700);
+
+    // Release and reclaim paths are all rejected after the terminal refund.
+    assert!(matches!(
+        f.c().try_release_milestone(&id, &0),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+    assert!(matches!(
+        f.c().try_release_partial(&id, &1, &1),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+    assert!(matches!(
+        f.c().try_reclaim_milestone(&id, &0),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+    assert!(matches!(
+        f.c().try_reclaim_expired(&id),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+}
+
+#[test]
+fn reclaim_expired_preserves_already_released_milestones() {
+    let f = fixture();
+    let id = f.funded(&[400, 600]);
+    f.c().release_milestone(&id, &0); // 400 paid in full
+
+    f.env.ledger().set_timestamp(10_001);
+    f.c().reclaim_expired(&id);
+
+    assert_eq!(f.balance(&f.freelancer), 400);
+    assert_eq!(f.balance(&f.client), 9_000 + 600);
+    assert_eq!(f.balance(&f.escrow), 0);
+
+    let data = f.c().get(&id);
+    let m0 = data.milestones.get(0).unwrap();
+    assert!(m0.released);
+    assert_eq!(m0.released_amount, 400, "paid milestone stays paid");
+    assert_eq!(m0.refunded_amount, 0, "paid milestone was not refunded");
+    let m1 = data.milestones.get(1).unwrap();
+    assert!(m1.released, "refunded milestone is settled");
+    assert_eq!(m1.released_amount, 0);
+    assert_eq!(m1.refunded_amount, 600);
+
+    let ev = event_data(&f.env, "refunded");
+    let refunded_total: i128 = field(&f.env, &ev, "amount");
+    assert_eq!(refunded_total, 600);
+    let refunded_m0: i128 = field(&f.env, &ev, "milestone_0_refunded");
+    let refunded_m1: i128 = field(&f.env, &ev, "milestone_1_refunded");
+    assert_eq!(refunded_m0, 0);
+    assert_eq!(refunded_m1, 600);
+}
+=======
 
 // ---------------------------------------------------------------------------
 // open_dispute
@@ -1528,6 +1640,94 @@ fn reclaim_after_dispute_timeout_refunds_unreleased() {
     assert_eq!(f.balance(&f.freelancer), 400);
     assert_eq!(f.balance(&f.escrow), 0);
     assert_eq!(f.c().get(&id).status, EscrowStatus::Refunded);
+
+    // Milestone-level settlement: the paid milestone stays paid, the
+    // unreleased milestone is marked refunded with its full amount.
+    let data = f.c().get(&id);
+    let m0 = data.milestones.get(0).unwrap();
+    assert!(m0.released);
+    assert_eq!(m0.released_amount, 400);
+    assert_eq!(m0.refunded_amount, 0);
+    let m1 = data.milestones.get(1).unwrap();
+    assert!(m1.released, "refunded milestone is settled");
+    assert_eq!(m1.released_amount, 0);
+    assert_eq!(m1.refunded_amount, 600);
+
+    let ev = event_data(&f.env, "refunded");
+    let refunded_total: i128 = field(&f.env, &ev, "amount");
+    assert_eq!(refunded_total, 600);
+    let refunded_m0: i128 = field(&f.env, &ev, "milestone_0_refunded");
+    let refunded_m1: i128 = field(&f.env, &ev, "milestone_1_refunded");
+    assert_eq!(refunded_m0, 0);
+    assert_eq!(refunded_m1, 600);
+
+    // Subsequent release/reclaim calls are rejected after the terminal refund.
+    assert!(matches!(
+        f.c().try_release_milestone(&id, &1),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+    assert!(matches!(
+        f.c().try_release_partial(&id, &1, &1),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+    assert!(matches!(
+        f.c().try_reclaim_milestone(&id, &1),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+    assert!(matches!(
+        f.c().try_reclaim_after_dispute_timeout(&id),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+}
+
+#[test]
+fn reclaim_after_dispute_timeout_after_partial_release_marks_refunded_amounts() {
+    let f = fixture();
+    let id = f.funded(&[400, 600]);
+    f.c().release_partial(&id, &0, &150);
+    f.c().open_dispute(&id, &f.client);
+
+    let deadline = f.c().dispute_deadline(&id);
+    f.env.ledger().set_timestamp(deadline + 1);
+    f.c().reclaim_after_dispute_timeout(&id);
+
+    // Unreleased balance was (400 - 150) + 600 = 850.
+    assert_eq!(f.balance(&f.client), 9_000 + 850);
+    assert_eq!(f.balance(&f.freelancer), 150);
+    assert_eq!(f.balance(&f.escrow), 0);
+    assert_eq!(f.c().get(&id).status, EscrowStatus::Refunded);
+
+    let data = f.c().get(&id);
+    let m0 = data.milestones.get(0).unwrap();
+    assert!(m0.released, "refunded milestone is settled");
+    assert_eq!(m0.released_amount, 150, "already-paid portion is preserved");
+    assert_eq!(m0.refunded_amount, 250, "unreleased remainder was refunded");
+    let m1 = data.milestones.get(1).unwrap();
+    assert!(m1.released, "refunded milestone is settled");
+    assert_eq!(m1.released_amount, 0);
+    assert_eq!(m1.refunded_amount, 600);
+
+    let ev = event_data(&f.env, "refunded");
+    let refunded_total: i128 = field(&f.env, &ev, "amount");
+    assert_eq!(refunded_total, 850);
+    let refunded_m0: i128 = field(&f.env, &ev, "milestone_0_refunded");
+    let refunded_m1: i128 = field(&f.env, &ev, "milestone_1_refunded");
+    assert_eq!(refunded_m0, 250);
+    assert_eq!(refunded_m1, 600);
+
+    // No milestone can be released or reclaimed after the terminal refund.
+    assert!(matches!(
+        f.c().try_release_milestone(&id, &0),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+    assert!(matches!(
+        f.c().try_release_partial(&id, &0, &1),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+    assert!(matches!(
+        f.c().try_reclaim_milestone(&id, &0),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
 }
 
 #[test]

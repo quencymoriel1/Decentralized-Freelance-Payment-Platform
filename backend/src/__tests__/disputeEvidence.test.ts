@@ -466,6 +466,7 @@ describe("POST /api/disputes/:id/evidence", () => {
       evidenceRow({
         note: null,
         fileName: "handoff.pdf",
+        fileUrl: "https://example.com/handoff.pdf",
         fileType: "application/pdf",
         author: { stellarAddress: FREELANCER },
       }),
@@ -479,7 +480,7 @@ describe("POST /api/disputes/:id/evidence", () => {
     });
 
     expect(res.status).toBe(201);
-    expect(res.body.evidence.fileUrl).toBe("https://example.com/handoff.zip");
+    expect(res.body.evidence.fileUrl).toBe("https://example.com/handoff.pdf");
     expect(db.disputeEvidence.create.mock.calls[0][0].data).toMatchObject({
       authorId: `user_${FREELANCER}`,
       note: null,
@@ -641,9 +642,10 @@ describe("evidence quotas (#517)", () => {
     });
 
     const res = await request("POST", "/dispute_1/evidence", FREELANCER, {
-      fileName: "handoff.zip",
-      fileUrl: "https://example.com/handoff.zip",
+      fileName: "handoff.pdf",
+      fileUrl: "https://example.com/handoff.pdf",
       fileSize: 20,
+      fileType: "application/pdf",
     });
 
     expect(res.status).toBe(409);
@@ -662,9 +664,10 @@ describe("evidence quotas (#517)", () => {
     );
 
     const res = await request("POST", "/dispute_1/evidence", FREELANCER, {
-      fileName: "fill.bin",
-      fileUrl: "https://example.com/fill.bin",
+      fileName: "fill.pdf",
+      fileUrl: "https://example.com/fill.pdf",
       fileSize: 20,
+      fileType: "application/pdf",
     });
 
     expect(res.status).toBe(201);

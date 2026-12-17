@@ -147,11 +147,40 @@ const milestone = registry.register(
     id: z.string(),
     jobId: z.string(),
     index: z.number().int().describe("Zero-based position in the job's breakdown"),
-    amount: z.string().describe("Whole units of the job's asset, at its precision"),
+    amount: z
+      .string()
+      .describe(
+        "Whole units of the job's asset as a decimal string, at the asset's configured precision " +
+          "(e.g. \"12.5000000\" for a 7-decimal asset). Never a JSON number: values are parsed " +
+          "exactly and inputs with more fractional digits than the asset supports are rejected.",
+      ),
     description: z.string().nullable(),
     status: milestoneStatus,
     deadline: z.string().datetime().nullable(),
     releasedAt: z.string().datetime().nullable(),
+  }),
+);
+
+const pendingMilestoneUpdate = registry.register(
+  "PendingMilestoneUpdate",
+  z.object({
+    id: z.string(),
+    escrowId: z.string(),
+    txHash: z.string().describe("Signed transaction hash awaiting on-chain confirmation"),
+    status: z
+      .enum(["PENDING", "CONFIRMED", "FAILED"])
+      .describe("PENDING until the update_milestones transaction is verified on-chain"),
+    milestones: z
+      .array(
+        z.object({
+          index: z.number().int(),
+          amount: z.string().describe("Decimal string in whole asset units, at asset precision"),
+          deadline: z.string().datetime().nullable(),
+        }),
+      )
+      .describe("Proposed milestones; not active until status is CONFIRMED"),
+    createdAt: z.string().datetime(),
+    confirmedAt: z.string().datetime().nullable(),
   }),
 );
 
@@ -358,7 +387,13 @@ const json = (schema: ZodTypeAny, description: string, headers?: HeadersConfig) 
 });
 
 const errors = {
-  400: { description: "The request was rejected (validation or a mapped contract error)" },
+  400: {
+    description:
+      "The request was rejected (validation or a mapped contract error). Monetary amounts must be " +
+      "decimal strings (or base-unit integers where documented) with no more fractional digits than " +
+      "the asset's configured decimals; excess precision, scientific notation, negative/zero values " +
+      "where disallowed and values exceeding i128 bounds are rejected explicitly rather than truncated.",
+  },
   401: { description: "Missing, invalid or expired bearer token" },
   403: { description: "The caller is authenticated but not allowed to do this" },
   404: { description: "The referenced job, dispute or user does not exist" },
@@ -980,7 +1015,9 @@ registry.registerPath({
   tags: ["Escrow"],
   summary: "Build escrow.release_partial",
   description:
-    "The client releases part of a milestone; `amount` is in whole asset units and is converted to base units.",
+    "The client releases part of a milestone; `amount` is a decimal string in whole asset units, parsed " +
+    "exactly using the asset's configured decimals (never a JS float). Inputs with more fractional " +
+    "digits than the asset supports, scientific notation, or values outside i128 bounds are rejected.",
   security: auth,
   request: { body: { content: { "application/json": { schema: releasePartialSchema } } } },
   responses: {
@@ -1031,6 +1068,10 @@ registry.registerPath({
   path: "/api/escrow/build/update-milestones",
   tags: ["Escrow"],
   summary: "Build escrow.update_milestones (client, before funding)",
+  description:
+    "Milestone amounts are decimal strings at the asset's configured precision (or base-unit integers " +
+    "where documented); excess precision, scientific notation and out-of-range values are rejected. " +
+    "Deadlines must satisfy the contract's milestone deadline rules.",
   security: auth,
   request: { body: { content: { "application/json": { schema: updateMilestonesSchema } } } },
   responses: { 200: json(unsignedTransaction, "Unsigned transaction"), 400: errors[400], 401: errors[401], 403: errors[403], 404: errors[404] },
@@ -1041,6 +1082,9 @@ registry.registerPath({
   path: "/api/escrow/build/milestones-batch",
   tags: ["Escrow"],
   summary: "Build batch milestone update transaction (client, before funding, issue #266)",
+  description:
+    "Milestone amounts are decimal strings at the asset's configured precision (or base-unit integers " +
+    "where documented); excess precision, scientific notation and out-of-range values are rejected.",
   security: auth,
   request: { body: { content: { "application/json": { schema: milestonesBatchSchema } } } },
   responses: {
@@ -1060,12 +1104,32 @@ registry.registerPath({
   path: "/api/escrow/{escrowId}/milestones",
   tags: ["Escrow"],
   summary: "Record a confirmed milestone edit",
+  description:
+    "Requires the signed `update_milestones` transaction hash. The on-chain transaction/event/state is " +
+    "verified before any DB milestone rows are activated; until then the edit is stored as a pending " +
+    "update intent and the job's active milestones are unchanged. Retries with the same tx hash are " +
+    "idempotent. Amounts are decimal strings at the asset's configured precision (or base-unit integers " +
+    "where documented); excess precision and out-of-range values are rejected.",
   security: auth,
   request: {
     params: z.object({ escrowId: z.string() }),
     body: { content: { "application/json": { schema: recordMilestonesSchema } } },
   },
-  responses: { 200: json(job, "The updated job with its new milestones"), 400: errors[400], 401: errors[401], 403: errors[403], 404: errors[404] },
+  responses: {
+    200: json(
+      job.extend({ pendingMilestoneUpdate: pendingMilestoneUpdate.nullable().optional() }),
+      "The job with its active milestones and, when confirmation is still pending, the pending update intent",
+    ),
+    202: json(
+      z.object({ pendingMilestoneUpdate }),
+      "The update intent was recorded and is awaiting on-chain confirmation; active milestones are unchanged",
+    ),
+    400: errors[400],
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+    409: errors[409],
+  },
 });
 
 registry.registerPath({
@@ -1086,10 +1150,36 @@ registry.registerPath({
   path: "/api/escrow/{escrowId}/receipt",
   tags: ["Escrow"],
   summary: "Get escrow receipt",
+  description:
+    "Totals are computed from on-chain base units (released, reclaimed/refunded and dispute shares) and " +
+    "conserved against the deposited amount. Reclaimed funds are reported separately and never counted " +
+    "as freelancer released earnings. Dispute resolution shares are loaded from the dispute records and " +
+    "rendered in the response.",
   request: { params: z.object({ escrowId: z.string() }) },
   responses: {
     200: {
-      ...json(z.record(z.string(), z.unknown()), "Escrow receipt"),
+      ...json(
+        z.object({
+          escrowId: z.string(),
+          asset: z.string(),
+          decimals: z.number().int().describe("Configured decimals for the asset"),
+          deposited: z.string().describe("Total deposited, as a decimal string in whole asset units"),
+          released: z.string().describe("Total released to the freelancer, excluding reclaimed funds"),
+          reclaimed: z.string().describe("Total reclaimed/refunded to the client"),
+          disputes: z
+            .array(
+              z.object({
+                id: z.string(),
+                status: disputeStatus,
+                clientShare: z.string().nullable().describe("Client share in whole asset units"),
+                freelancerShare: z.string().nullable().describe("Freelancer share in whole asset units"),
+                resolvedAt: z.string().datetime().nullable(),
+              }),
+            )
+            .describe("Dispute records and their on-chain resolution shares"),
+        }),
+        "Escrow receipt",
+      ),
       headers: {
         ETag: { schema: { type: "string" }, description: "Entity tag for caching" },
         "Cache-Control": { schema: { type: "string" }, description: "Cache control directives" },
@@ -1403,7 +1493,7 @@ registry.registerPath({
   summary: "Get an address's weighted aggregate reputation",
   description:
     "Mirrors `reputation.get_aggregate`: each counted rating is weighted by its escrow's " +
-    "total amount (normalized to 7 decimals, so token precision does not matter), and each escrow counts once per rater. `totalScore` and " +
+    "total amount (normalized to the asset's configured decimals, so token precision does not matter), and each escrow counts once per rater. `totalScore` and " +
     "`weight` are the contract's u64 fields as decimal strings; `averageScore` is " +
     "`totalScore / weight` (0 when there are no counted ratings).",
   request: { params: z.object({ address: z.string() }) },

@@ -30,7 +30,27 @@ const h = vi.hoisted(() => ({
     delete: vi.fn(async () => ({})),
     deleteMany: vi.fn(async () => ({ count: 0 })),
   },
+  // In-memory stand-in for the shared Redis store. It lives outside the app
+  // module so it survives `createApp()` calls, exactly like Redis does across
+  // replicas and restarts.
+  sharedStore: new Map<string, { totalHits: number; resetTime: Date | undefined }>(),
+  storeOptions: [] as unknown[],
 }));
+
+// Capture the store option handed to every limiter so tests can assert that
+// the challenge and auth limiters are wired to the same shared store.
+vi.mock("../middleware/rateLimit", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../middleware/rateLimit")>();
+  const wrap = (fn: typeof actual.createAuthRateLimiter) =>
+    ((options: Parameters<typeof actual.createAuthRateLimiter>[0]) => {
+      h.storeOptions.push(options?.store);
+      return fn(options);
+    }) as typeof actual.createAuthRateLimiter;
+  return {
+    ...actual,
+    createAuthRateLimiter: wrap(actual.createAuthRateLimiter),
+  };
+});
 
 // The auth routes are the only ones these tests reach; everything else in the
 // app is never invoked, so a single-model mock is enough.
@@ -144,6 +164,51 @@ describe("the auth budget is dedicated", () => {
       // the database mock has no $queryRaw, but never the auth limiter's 429.
       const health = await fetch(`${baseUrl}/health`);
       expect(health.status).not.toBe(429);
+    });
+  });
+});
+
+describe("challenge limiter uses the shared store", () => {
+  it("passes the same store instance to the challenge and auth limiters", async () => {
+    h.storeOptions.length = 0;
+    await withApp(async () => {
+      // createApp() builds both limiters; neither may fall back to the
+      // default in-memory store.
+      expect(h.storeOptions.length).toBeGreaterThanOrEqual(2);
+      for (const store of h.storeOptions) {
+        expect(store).toBeDefined();
+      }
+      // The challenge and auth limiters must share one store instance.
+      expect(new Set(h.storeOptions).size).toBe(1);
+    });
+  });
+
+  it("enforces one counter across simulated replicas", async () => {
+    // Two independent app instances stand in for two backend replicas. They
+    // share the module-level store, so the budget is spent once, not twice.
+    await withApp(async (replicaA) => {
+      expect((await challenge(replicaA)).status).toBe(200);
+      expect((await challenge(replicaA)).status).toBe(200);
+      expect((await challenge(replicaA)).status).toBe(429);
+
+      await withApp(async (replicaB) => {
+        // A fresh replica must still see the exhausted budget.
+        expect((await challenge(replicaB)).status).toBe(429);
+      });
+    });
+  });
+
+  it("does not reset challenge throttling when a replica restarts", async () => {
+    await withApp(async (replicaA) => {
+      expect((await challenge(replicaA)).status).toBe(200);
+      expect((await challenge(replicaA)).status).toBe(200);
+      expect((await challenge(replicaA)).status).toBe(429);
+    });
+
+    // Simulate a restart: a brand-new app process/instance. The shared store
+    // retains the counter, so throttling persists.
+    await withApp(async (restarted) => {
+      expect((await challenge(restarted)).status).toBe(429);
     });
   });
 });

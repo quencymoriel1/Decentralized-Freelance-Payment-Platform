@@ -182,6 +182,18 @@ jobs:
       - run: npm ci
       - run: npx prisma generate
 
+      # Issue #551: fail when contract event definitions, docs/EVENTS.md, the
+      # backend indexer mappings or README contract test counts drift apart.
+      - name: Contract event docs drift check
+        run: node ../scripts/check_docs.mjs
+
+      # Issue #549: validate the committed deployment record and the complete
+      # evidence sample so manifest schema/evidence cannot silently regress.
+      - name: Verify deployment manifests
+        run: |
+          node ../scripts/verify_deployment.mjs --manifest ../deployments/testnet.json
+          node ../scripts/verify_deployment.mjs --manifest ../deployments/testnet.example.json --profile testnet --require-evidence
+
       # Apply every committed migration to an empty database. A migration that
       # does not run (broken SQL, a bad ordering) fails the build here, exactly
       # as it would fail the container's start-up command (#53).

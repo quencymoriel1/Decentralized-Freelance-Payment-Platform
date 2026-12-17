@@ -5,15 +5,16 @@
 #
 # Usage:
 #   scripts/deploy_testnet.sh          # once, to deploy + initialize
-#   scripts/demo_testnet.sh            # then run the demo (default: XLM)
-#   scripts/demo_testnet.sh --usdc     # or run with USDC SAC
+#   scripts/demo_testnet.sh            # then run the demo (manifest DEFAULT_ASSET, USDC)
+#   scripts/demo_testnet.sh --xlm      # run with the native XLM SAC instead
 #
 # Environment variables:
 #   NETWORK           – stellar network (default: testnet)
 #   IDENTITY          – funded identity used as the client (default: deployer)
 #   FREELANCER        – public key of the freelancer (default: a generated identity)
-#   USE_USDC          – set to 1 to use USDC SAC
-#   TOKEN_CONTRACT_ID – SAC to pay with. Defaults to testnet XLM SAC or USDC SAC.
+#   DEFAULT_ASSET     – asset to use when TOKEN_CONTRACT_ID is unset (default: manifest or USDC)
+#   TOKEN_CONTRACT_ID – explicit SAC to pay with, overriding DEFAULT_ASSET
+# Legacy switches: USE_USDC=1 selects USDC, USE_USDC=0 selects XLM.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -34,6 +35,8 @@ ESCROW="$(json escrow_contract_id)"
 DISPUTE="$(json dispute_contract_id)"
 REPUTATION="$(json reputation_contract_id)"
 CONTRACT_USDC="$(json usdc_contract_id)"
+CONTRACT_XLM="$(json xlm_contract_id)"
+MANIFEST_DEFAULT_ASSET="$(json default_asset)"
 
 CLIENT="$(stellar keys address "$IDENTITY")"
 
@@ -43,35 +46,38 @@ if ! stellar keys address "$FREELANCER_IDENTITY" >/dev/null 2>&1; then
 fi
 FREELANCER="$(stellar keys address "$FREELANCER_IDENTITY")"
 
-USE_USDC="${USE_USDC:-0}"
-if [ "${1:-}" = "--usdc" ]; then
-  USE_USDC=1
+ASSET="${DEFAULT_ASSET:-${MANIFEST_DEFAULT_ASSET:-USDC}}"
+if [ "${USE_USDC:-}" = "1" ] || [ "${1:-}" = "--usdc" ]; then
+  ASSET="USDC"
+elif [ "${USE_USDC:-}" = "0" ] || [ "${1:-}" = "--xlm" ]; then
+  ASSET="XLM"
 fi
+ASSET="$(printf '%s' "$ASSET" | tr '[:lower:]' '[:upper:]')"
 
 TOKEN="${TOKEN_CONTRACT_ID:-}"
 if [ -z "$TOKEN" ]; then
-  if [ "$USE_USDC" = "1" ]; then
-    if [ -n "$CONTRACT_USDC" ]; then
-      TOKEN="$CONTRACT_USDC"
+  case "$ASSET" in
+    USDC)
+      TOKEN="${CONTRACT_USDC:-CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA}"
       echo "==> Using configured testnet USDC SAC: $TOKEN"
-    else
-      echo "==> Resolving mock USDC SAC..."
-      if ! stellar keys address usdc-issuer >/dev/null 2>&1; then
-        echo "    generating usdc-issuer identity..."
-        stellar keys generate usdc-issuer --network "$NETWORK" --fund
-      fi
-      ISSUER="$(stellar keys address usdc-issuer)"
-      TOKEN="$(stellar contract id asset --asset "USDC:$ISSUER" --network "$NETWORK")"
-      stellar contract asset deploy --asset "USDC:$ISSUER" --source usdc-issuer --network "$NETWORK" >/dev/null 2>&1 || true
-      echo "    minting 1,000 mock USDC to client ($CLIENT)..."
-      stellar contract invoke --id "$TOKEN" --source usdc-issuer --network "$NETWORK" -- mint --to "$CLIENT" --amount 10000000000 >/dev/null 2>&1 || true
-      echo "==> Using mock USDC SAC: $TOKEN"
-    fi
-  else
-    TOKEN="$(stellar contract id asset --asset native --network "$NETWORK")"
-    echo "==> No USDC requested; using testnet native XLM SAC: $TOKEN"
-  fi
+      ;;
+    XLM)
+      TOKEN="${CONTRACT_XLM:-CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC}"
+      echo "==> Using configured testnet XLM SAC: $TOKEN"
+      ;;
+    *)
+      echo "error: unsupported DEFAULT_ASSET '$ASSET' (expected USDC or XLM); set TOKEN_CONTRACT_ID explicitly" >&2
+      exit 1
+      ;;
+  esac
 fi
+
+case "$TOKEN" in
+  CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA)
+    echo "==> Demo pays in canonical testnet USDC; fund the client with testnet USDC before running." ;;
+  CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC)
+    echo "==> Demo pays in native XLM (testnet)." ;;
+esac
 
 EXPIRY=$(( $(date +%s) + 3600 ))
 # Per-milestone deadlines (u64, unix seconds). The contract stores them but does

@@ -7,11 +7,44 @@ export const scAddress = (address: string): xdr.ScVal =>
 export const scU32 = (n: number): xdr.ScVal =>
   nativeToScVal(n, { type: "u32" });
 
-export const scU64 = (n: number | bigint): xdr.ScVal =>
-  nativeToScVal(n, { type: "u64" });
+const U64_MAX = (1n << 64n) - 1n;
+const I128_MIN = -(1n << 127n);
+const I128_MAX = (1n << 127n) - 1n;
 
-export const scI128 = (n: number | bigint): xdr.ScVal =>
-  nativeToScVal(n, { type: "i128" });
+/** Coerce a non-negative integer input to bigint, rejecting JS Number monetary values. */
+function toUnsignedBigInt(value: number | bigint, label: string): bigint {
+  if (typeof value === "number") {
+    throw new TypeError(
+      `${label} must be provided as a bigint base-unit value, not a JS number`,
+    );
+  }
+  if (value < 0n) {
+    throw new RangeError(`${label} must be non-negative`);
+  }
+  return value;
+}
+
+export const scU64 = (n: number | bigint): xdr.ScVal => {
+  const value = toUnsignedBigInt(n, "u64");
+  if (value > U64_MAX) {
+    throw new RangeError(`u64 value ${value.toString()} exceeds maximum ${U64_MAX.toString()}`);
+  }
+  return nativeToScVal(value, { type: "u64" });
+};
+
+export const scI128 = (n: number | bigint): xdr.ScVal => {
+  if (typeof n === "number") {
+    throw new TypeError(
+      "i128 amount must be provided as a bigint base-unit value, not a JS number",
+    );
+  }
+  if (n < I128_MIN || n > I128_MAX) {
+    throw new RangeError(
+      `i128 value ${n.toString()} is outside the representable range [${I128_MIN.toString()}, ${I128_MAX.toString()}]`,
+    );
+  }
+  return nativeToScVal(n, { type: "i128" });
+};
 
 export const scString = (value: string): xdr.ScVal =>
   nativeToScVal(value, { type: "string" });

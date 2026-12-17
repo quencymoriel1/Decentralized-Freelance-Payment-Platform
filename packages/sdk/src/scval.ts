@@ -10,8 +10,43 @@ export const scU32 = (n: number): xdr.ScVal =>
 export const scU64 = (n: number | bigint): xdr.ScVal =>
   nativeToScVal(n, { type: "u64" });
 
-export const scI128 = (n: number | bigint): xdr.ScVal =>
-  nativeToScVal(n, { type: "i128" });
+/** Inclusive bounds of a signed 128-bit integer. */
+export const I128_MIN = -(2n ** 127n);
+export const I128_MAX = 2n ** 127n - 1n;
+
+/**
+ * Encode a signed 128-bit integer from exact base units.
+ *
+ * Monetary values must be supplied as `bigint` (or a decimal string of base units);
+ * JS `number` inputs are rejected because they cannot represent values above 2^53
+ * or fractional base units without silent precision loss.
+ */
+export const scI128 = (n: bigint | string): xdr.ScVal => {
+  let value: bigint;
+  if (typeof n === "bigint") {
+    value = n;
+  } else if (typeof n === "string") {
+    const trimmed = n.trim();
+    if (!/^[+-]?\d+$/.test(trimmed)) {
+      throw new RangeError(
+        `Invalid i128 base-unit string "${n}": expected an integer without decimals or exponent notation`,
+      );
+    }
+    value = BigInt(trimmed);
+  } else {
+    throw new TypeError(
+      "scI128 requires a bigint (or integer string) of base units; JS number monetary values are not allowed",
+    );
+  }
+
+  if (value < I128_MIN || value > I128_MAX) {
+    throw new RangeError(
+      `i128 value ${value.toString()} is out of bounds [${I128_MIN.toString()}, ${I128_MAX.toString()}]`,
+    );
+  }
+
+  return nativeToScVal(value, { type: "i128" });
+};
 
 export const scString = (value: string): xdr.ScVal =>
   nativeToScVal(value, { type: "string" });

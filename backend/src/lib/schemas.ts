@@ -7,6 +7,7 @@
  */
 
 import { z } from "zod";
+import { config } from "../config";
 import { MAX_DELIVERABLE_DATA_URL_LENGTH, sanitizeDeliverable } from "./sanitizer";
 import { JobStatus } from "@prisma/client";
 import { isSkillTag, MAX_JOB_TAGS, SKILL_TAG_SLUGS } from "./tags";
@@ -22,26 +23,252 @@ export const MAX_COVER_LETTER_LENGTH = 3000;
 export const MAX_DELIVERABLE_DESCRIPTION_LENGTH = 1000;
 
 /**
- * A milestone amount, in whole units of the job's asset (issue #41): a
- * positive number, or a positive decimal string. The field is asset-neutral,
- * so the same schema validates an XLM job and a USDC job.
- *
- * The string form lets a client send exactly what the user typed instead of a
- * binary float it round-tripped through `Number`, so the value the API stores
- * and sums is the value that was entered (see `sumAmounts` in lib/assets.ts).
+ * Maximum number of decimals any configured asset may declare. Used as the
+ * default upper bound when a schema is not bound to a specific asset.
  */
-const amountSchema = z.union([
-  z.number().positive(),
-  z
-    .string()
-    .regex(/^\d+(\.\d+)?$/, "Amount must be a positive decimal number")
-    .refine((value) => Number(value) > 0, "Amount must be greater than zero"),
-]);
+export const MAX_ASSET_DECIMALS = 18;
+
+/** Maximum value of a signed 128-bit integer (Soroban `i128`). */
+const MAX_I128 = (1n << 127n) - 1n;
+
+/**
+ * Strict decimal-string pattern: no sign, no scientific notation, no
+ * whitespace, at least one digit before the decimal point and, if a decimal
+ * point is present, at least one digit after it.
+ */
+const DECIMAL_STRING_PATTERN = /^\d+(\.\d+)?$/;
+
+/**
+ * Strict base-unit integer pattern: digits only, no sign, no decimal point.
+ */
+const BASE_UNIT_STRING_PATTERN = /^\d+$/;
+
+/**
+ * Parse a decimal string into exact base units for an asset with `decimals`
+ * fractional digits. Returns `null` when the value is malformed, has more
+ * fractional digits than the asset supports, or overflows `i128`.
+ *
+ * This never touches JS floating point: the integer and fractional parts are
+ * handled as strings and combined with BigInt arithmetic.
+ */
+export function parseDecimalToBaseUnits(
+  value: string,
+  decimals: number,
+): bigint | null {
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > MAX_ASSET_DECIMALS) {
+    return null;
+  }
+  if (!DECIMAL_STRING_PATTERN.test(value)) return null;
+
+  const [wholePart, fracPart = ""] = value.split(".");
+  if (fracPart.length > decimals) return null;
+
+  const paddedFrac = fracPart.padEnd(decimals, "0");
+  const combined = `${wholePart}${paddedFrac}`.replace(/^0+(?=\d)/, "");
+  let baseUnits: bigint;
+  try {
+    baseUnits = BigInt(combined);
+  } catch {
+    return null;
+  }
+  if (baseUnits > MAX_I128) return null;
+  return baseUnits;
+}
+
+/**
+ * Parse a base-unit integer (as a string of digits or a safe integer) into a
+ * BigInt, rejecting negatives, fractions and values above `i128`.
+ */
+export function parseBaseUnits(value: string | number): bigint | null {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0) return null;
+    return BigInt(value);
+  }
+  if (!BASE_UNIT_STRING_PATTERN.test(value)) return null;
+  let baseUnits: bigint;
+  try {
+    baseUnits = BigInt(value);
+  } catch {
+    return null;
+  }
+  if (baseUnits > MAX_I128) return null;
+  return baseUnits;
+}
+
+/**
+ * Build a strict monetary amount schema for an asset with `decimals`
+ * fractional digits.
+ *
+ * Accepted forms:
+ *  - a decimal string (e.g. `"12.5"`) with at most `decimals` fractional
+ *    digits, or
+ *  - a base-unit integer (string of digits, or a safe JS integer) that is
+ *    already expressed in the asset's smallest unit.
+ *
+ * Rejected: negative/zero values (unless `allowZero`), scientific notation,
+ * excess fractional precision, non-safe JS numbers and values above `i128`.
+ */
+export function createAmountSchema(options: {
+  decimals: number;
+  allowZero?: boolean;
+  /** When true, only base-unit integers are accepted (no decimal strings). */
+  baseUnitsOnly?: boolean;
+}) {
+  const { decimals, allowZero = false, baseUnitsOnly = false } = options;
+
+  return z
+    .union([z.string(), z.number()])
+    .superRefine((value, ctx) => {
+      if (typeof value === "number") {
+        if (!Number.isSafeInteger(value)) {
+          ctx.addIssue({
+            code: "custom",
+            message:
+              "Amount must be a decimal string or a safe base-unit integer (no floating point)",
+          });
+          return;
+        }
+        if (value < 0 || (!allowZero && value === 0)) {
+          ctx.addIssue({
+            code: "custom",
+            message: allowZero
+              ? "Amount must not be negative"
+              : "Amount must be greater than zero",
+          });
+          return;
+        }
+        const parsed = parseBaseUnits(value);
+        if (parsed === null) {
+          ctx.addIssue({
+            code: "custom",
+            message: "Amount exceeds the maximum supported value",
+          });
+        }
+        return;
+      }
+
+      // String input.
+      if (/[eE]/.test(value)) {
+        ctx.addIssue({
+          code: "custom",
+          message: "Amount must not use scientific notation",
+        });
+        return;
+      }
+
+      const isBaseUnits = BASE_UNIT_STRING_PATTERN.test(value);
+      const isDecimal = DECIMAL_STRING_PATTERN.test(value);
+      if (!isBaseUnits && !isDecimal) {
+        ctx.addIssue({
+          code: "custom",
+          message: "Amount must be a positive decimal number",
+        });
+        return;
+      }
+
+      if (baseUnitsOnly && !isBaseUnits) {
+        ctx.addIssue({
+          code: "custom",
+          message: "Amount must be an integer number of base units",
+        });
+        return;
+      }
+
+      // A string without a decimal point is ambiguous: treat it as a decimal
+      // amount in whole units unless `baseUnitsOnly` is set. Base-unit strings
+      // are accepted via the numeric branch above when they are safe integers.
+      const parsed = isDecimal
+        ? parseDecimalToBaseUnits(value, decimals)
+        : parseBaseUnits(value);
+
+      if (parsed === null) {
+        if (isDecimal && value.includes(".")) {
+          const frac = value.split(".")[1] ?? "";
+          if (frac.length > decimals) {
+            ctx.addIssue({
+              code: "custom",
+              message: `Amount supports at most ${decimals} decimal places`,
+            });
+            return;
+          }
+        }
+        ctx.addIssue({
+          code: "custom",
+          message: "Amount exceeds the maximum supported value",
+        });
+        return;
+      }
+
+      if (parsed === 0n && !allowZero) {
+        ctx.addIssue({
+          code: "custom",
+          message: "Amount must be greater than zero",
+        });
+      }
+    })
+    .transform((value) => value);
+}
+
+/**
+ * Default amount schema used by asset-neutral endpoints (e.g. proposals).
+ * Accepts decimal strings with up to `MAX_ASSET_DECIMALS` fractional digits or
+ * safe base-unit integers; never accepts lossy floating-point numbers.
+ */
+export const amountSchema = createAmountSchema({ decimals: MAX_ASSET_DECIMALS });
+
+/**
+ * Milestone deadline validation, aligned with the contract/backend rules:
+ * an ISO-8601 datetime string that is strictly in the future.
+ */
+export const milestoneDeadlineSchema = z
+  .string()
+  .datetime({ offset: true })
+  .refine(
+    (value) => {
+      const time = Date.parse(value);
+      return Number.isFinite(time) && time > Date.now();
+    },
+    { message: "Deadline must be a valid future datetime" },
+  );
 
 export const milestoneSchema = z.object({
   description: z.string().max(MAX_MILESTONE_DESCRIPTION_LENGTH).optional(),
   amount: amountSchema,
-  deadline: z.string().datetime().optional(),
+  deadline: milestoneDeadlineSchema.optional(),
+});
+
+/**
+ * Editable milestone payload for `PUT /api/escrow/:escrowId/milestones`.
+ *
+ * Amounts are strict decimal strings or base-unit integers validated against
+ * the job asset's configured decimals (see `createAmountSchema`). The signed
+ * transaction hash is required so the route can confirm the on-chain
+ * `update_milestones` result before activating DB changes.
+ */
+export const editableMilestoneSchema = z.object({
+  description: z.string().max(MAX_MILESTONE_DESCRIPTION_LENGTH).optional(),
+  amount: amountSchema,
+  deadline: milestoneDeadlineSchema.optional(),
+});
+
+export const updateMilestonesSchema = z.object({
+  milestones: z.array(editableMilestoneSchema).min(1),
+  /** Signed transaction hash of the on-chain `update_milestones` call. */
+  txHash: z
+    .string()
+    .regex(/^[0-9a-fA-F]{64}$/, "txHash must be a 64-character hex string"),
+});
+
+/**
+ * Partial release payload: amount is a strict decimal string or base-unit
+ * integer validated against the job asset's configured decimals.
+ */
+export const releasePartialSchema = z.object({
+  amount: amountSchema,
+  txHash: z
+    .string()
+    .regex(/^[0-9a-fA-F]{64}$/, "txHash must be a 64-character hex string")
+    .optional(),
 });
 
 /**
@@ -63,8 +290,11 @@ export const createJobSchema = z.object({
   description: z.string().min(10).max(MAX_JOB_DESCRIPTION_LENGTH),
   milestones: z.array(milestoneSchema).min(1),
   expiresAt: z.string().datetime().optional(),
-  /** Asset symbol the job pays in; must be in the registry. Defaults to USDC. */
-  asset: z.string().default("USDC"),
+  /**
+   * Asset symbol the job pays in; must be in the registry. Defaults to the
+   * deployment's configured DEFAULT_ASSET (USDC unless explicitly overridden).
+   */
+  asset: z.string().default(config.DEFAULT_ASSET),
   /** Curated skill tags describing the work (issue #70). */
   tags: jobTagsSchema,
 });
@@ -126,6 +356,23 @@ export const createProposalSchema = z.object({
   coverLetter: z.string().min(5).max(MAX_COVER_LETTER_LENGTH).optional(),
   proposedRate: amountSchema.optional(),
 });
+
+/**
+ * Build a job-creation schema bound to a specific asset's decimals so that
+ * milestone amounts are validated against the canonical asset metadata.
+ */
+export function createJobSchemaForAsset(decimals: number) {
+  const assetAmountSchema = createAmountSchema({ decimals });
+  return createJobSchema.extend({
+    milestones: z
+      .array(
+        milestoneSchema.extend({
+          amount: assetAmountSchema,
+        }),
+      )
+      .min(1),
+  });
+}
 
 export const deliverableUploadSchema = z.object({
   fileName: z.string().min(1).max(255),

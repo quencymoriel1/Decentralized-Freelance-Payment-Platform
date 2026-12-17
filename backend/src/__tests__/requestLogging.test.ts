@@ -74,6 +74,115 @@ describe("requestLogger", () => {
     expect(String(entry.path)).not.toContain("jwt-secret");
   });
 
+  it("redacts all sensitive query parameters on SSE stream requests", () => {
+    const lines: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+
+    const req = {
+      method: "GET",
+      originalUrl:
+        "/api/messages/job_1/stream?token=sse-jwt&access_token=at-secret&authorization=auth-secret&auth=a-secret&secret=s-secret&key=k-secret&api_key=ak-secret&jobId=job_1",
+    } as Request;
+    const res = new EventEmitter() as unknown as Response & EventEmitter;
+    (res as unknown as { statusCode: number }).statusCode = 200;
+    const next = vi.fn();
+
+    requestLogger()(req, res as unknown as Response, next);
+    res.emit("finish");
+
+    expect(lines).toHaveLength(1);
+    const raw = lines[0];
+    for (const secret of [
+      "sse-jwt",
+      "at-secret",
+      "auth-secret",
+      "a-secret",
+      "s-secret",
+      "k-secret",
+      "ak-secret",
+    ]) {
+      expect(raw).not.toContain(secret);
+    }
+    const entry = JSON.parse(raw) as Record<string, unknown>;
+    expect(entry.path).toBe(
+      "/api/messages/job_1/stream?token=[REDACTED]&access_token=[REDACTED]&authorization=[REDACTED]&auth=[REDACTED]&secret=[REDACTED]&key=[REDACTED]&api_key=[REDACTED]&jobId=job_1",
+    );
+  });
+
+  it("redacts the metrics token while keeping the path for correlation", () => {
+    const lines: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+
+    const req = {
+      method: "GET",
+      originalUrl: "/metrics?token=metrics-secret-token",
+    } as Request;
+    const res = new EventEmitter() as unknown as Response & EventEmitter;
+    (res as unknown as { statusCode: number }).statusCode = 200;
+    const next = vi.fn();
+
+    requestLogger()(req, res as unknown as Response, next);
+    res.emit("finish");
+
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).not.toContain("metrics-secret-token");
+    const entry = JSON.parse(lines[0]) as Record<string, unknown>;
+    expect(entry.path).toBe("/metrics?token=[REDACTED]");
+  });
+
+  it("redacts URL-encoded and nested sensitive query parameters", () => {
+    const lines: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+
+    const req = {
+      method: "GET",
+      originalUrl:
+        "/api/verify?%74oken=encoded-secret&filter%5Btoken%5D=nested-secret&filter[api_key]=nested-key&page=2",
+    } as Request;
+    const res = new EventEmitter() as unknown as Response & EventEmitter;
+    (res as unknown as { statusCode: number }).statusCode = 200;
+    const next = vi.fn();
+
+    requestLogger()(req, res as unknown as Response, next);
+    res.emit("finish");
+
+    expect(lines).toHaveLength(1);
+    const raw = lines[0];
+    expect(raw).not.toContain("encoded-secret");
+    expect(raw).not.toContain("nested-secret");
+    expect(raw).not.toContain("nested-key");
+    const entry = JSON.parse(raw) as Record<string, unknown>;
+    expect(String(entry.path)).toContain("page=2");
+    expect(String(entry.path)).toContain("/api/verify");
+  });
+
+  it("keeps non-sensitive paths and query parameters intact for correlation", () => {
+    const lines: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+
+    const req = {
+      method: "GET",
+      originalUrl: "/api/jobs?status=ACTIVE&page=3&sort=createdAt",
+    } as Request;
+    const res = new EventEmitter() as unknown as Response & EventEmitter;
+    (res as unknown as { statusCode: number }).statusCode = 200;
+    const next = vi.fn();
+
+    requestLogger()(req, res as unknown as Response, next);
+    res.emit("finish");
+
+    const entry = JSON.parse(lines[0]) as Record<string, unknown>;
+    expect(entry.path).toBe("/api/jobs?status=ACTIVE&page=3&sort=createdAt");
+  });
+
   it("is not installed on the app under NODE_ENV=test", async () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
 

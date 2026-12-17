@@ -109,6 +109,18 @@ export const dbConnectionStatus = new client.Gauge({
   registers: [register],
 });
 
+// Scheduled cleanup retention observability (issue #554)
+export const cleanupDeletedRowsTotal = new client.Counter({
+  name: "freelance_cleanup_deleted_rows_total",
+  help: "Total rows deleted by the scheduled cleanup job by target table",
+  labelNames: ["target"] as const,
+  registers: [register],
+});
+
+export function recordCleanupDeletedRows(target: string, count: number): void {
+  if (count > 0) cleanupDeletedRowsTotal.inc({ target }, count);
+}
+
 // Reconciliation and retention observability (issues #503, #504)
 export const reconciliationLastRunTimestampSeconds = new client.Gauge({
   name: "freelance_reconciliation_last_run_timestamp_seconds",

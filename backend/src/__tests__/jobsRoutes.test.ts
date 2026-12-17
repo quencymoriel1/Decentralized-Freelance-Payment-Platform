@@ -158,6 +158,7 @@ describe("GET /api/jobs?tag=", () => {
 
     expect(h.job.findMany).toHaveBeenCalledTimes(1);
     expect(h.job.findMany.mock.calls[0][0].where).toEqual({
+      archivedAt: null,
       status: { not: "CANCELLED" },
       tags: { has: "smart-contracts" },
     });
@@ -167,6 +168,7 @@ describe("GET /api/jobs?tag=", () => {
     await get("/?status=ACTIVE&tag=web-development");
 
     expect(h.job.findMany.mock.calls[0][0].where).toEqual({
+      archivedAt: null,
       status: "ACTIVE",
       tags: { has: "web-development" },
     });
@@ -177,6 +179,7 @@ describe("GET /api/jobs?tag=", () => {
 
     // No status filter means "everything open", which excludes withdrawals.
     expect(h.job.findMany.mock.calls[0][0].where).toEqual({
+      archivedAt: null,
       status: { not: "CANCELLED" },
     });
   });
@@ -186,7 +189,7 @@ describe("GET /api/jobs?tag=", () => {
 
     // The default hides them, but a status filter is an explicit request and
     // must still reach the database unchanged.
-    expect(h.job.findMany.mock.calls[0][0].where).toEqual({ status: "CANCELLED" });
+    expect(h.job.findMany.mock.calls[0][0].where).toEqual({ status: "CANCELLED", archivedAt: null });
   });
 
   it("rejects a tag outside the taxonomy with the accepted list", async () => {

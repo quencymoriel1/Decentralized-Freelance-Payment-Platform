@@ -5,26 +5,26 @@ CREATE INDEX "DisputeEvidence_disputeId_createdAt_id_idx"
   ON "DisputeEvidence"("disputeId", "createdAt", "id");
 
 -- Issue #519: persisted arbitrator approvals keyed by (dispute, panel version, arbitrator).
+-- Unified with the approval-progress columns from #501/#563.
 CREATE TABLE "DisputeApproval" (
   "id" TEXT NOT NULL,
   "disputeId" TEXT NOT NULL,
-  "panelVersion" INTEGER NOT NULL,
+  "eventId" TEXT,
   "arbitrator" TEXT NOT NULL,
-  "clientShare" DECIMAL(36,18) NOT NULL,
-  "freelancerShare" DECIMAL(36,18) NOT NULL,
-  "eventId" TEXT NOT NULL,
+  "panelVersion" INTEGER NOT NULL DEFAULT 0,
+  "clientShare" DECIMAL(36,18) NOT NULL DEFAULT 0,
+  "freelancerShare" DECIMAL(36,18) NOT NULL DEFAULT 0,
+  "ledger" BIGINT,
   "txHash" TEXT,
-  "ledger" BIGINT NOT NULL,
-  "approvedAt" TIMESTAMP(3) NOT NULL,
+  "approvedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT "DisputeApproval_pkey" PRIMARY KEY ("id")
 );
 
+CREATE UNIQUE INDEX "DisputeApproval_eventId_key" ON "DisputeApproval"("eventId");
+CREATE INDEX "DisputeApproval_disputeId_idx" ON "DisputeApproval"("disputeId");
 CREATE UNIQUE INDEX "DisputeApproval_disputeId_panelVersion_arbitrator_key"
   ON "DisputeApproval"("disputeId", "panelVersion", "arbitrator");
-CREATE UNIQUE INDEX "DisputeApproval_eventId_key" ON "DisputeApproval"("eventId");
-CREATE INDEX "DisputeApproval_disputeId_panelVersion_idx"
-  ON "DisputeApproval"("disputeId", "panelVersion");
 
 ALTER TABLE "DisputeApproval"
   ADD CONSTRAINT "DisputeApproval_disputeId_fkey"

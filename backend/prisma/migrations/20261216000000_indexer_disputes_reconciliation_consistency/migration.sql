@@ -47,20 +47,6 @@ CREATE TABLE "MilestoneRelease" (
 );
 
 -- CreateTable
-CREATE TABLE "DisputeApproval" (
-    "id" TEXT NOT NULL,
-    "disputeId" TEXT NOT NULL,
-    "eventId" TEXT,
-    "arbitratorAddress" TEXT NOT NULL,
-    "panelVersion" INTEGER NOT NULL DEFAULT 0,
-    "ledger" INTEGER,
-    "txHash" TEXT,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-
-    CONSTRAINT "DisputeApproval_pkey" PRIMARY KEY ("id")
-);
-
--- CreateTable
 CREATE TABLE "IndexerProcessedEvent" (
     "id" TEXT NOT NULL,
     "ledger" INTEGER NOT NULL,
@@ -157,15 +143,6 @@ CREATE UNIQUE INDEX "MilestoneRelease_eventId_key" ON "MilestoneRelease"("eventI
 CREATE INDEX "MilestoneRelease_milestoneId_createdAt_idx" ON "MilestoneRelease"("milestoneId", "createdAt");
 
 -- CreateIndex
-CREATE UNIQUE INDEX "DisputeApproval_eventId_key" ON "DisputeApproval"("eventId");
-
--- CreateIndex
-CREATE INDEX "DisputeApproval_disputeId_idx" ON "DisputeApproval"("disputeId");
-
--- CreateIndex
-CREATE UNIQUE INDEX "DisputeApproval_disputeId_panelVersion_arbitratorAddress_key" ON "DisputeApproval"("disputeId", "panelVersion", "arbitratorAddress");
-
--- CreateIndex
 CREATE INDEX "IndexerProcessedEvent_ledger_idx" ON "IndexerProcessedEvent"("ledger");
 
 -- CreateIndex
@@ -191,7 +168,4 @@ CREATE UNIQUE INDEX "Notification_dedupeKey_key" ON "Notification"("dedupeKey");
 
 -- AddForeignKey
 ALTER TABLE "MilestoneRelease" ADD CONSTRAINT "MilestoneRelease_milestoneId_fkey" FOREIGN KEY ("milestoneId") REFERENCES "Milestone"("id") ON DELETE CASCADE ON UPDATE CASCADE;
-
--- AddForeignKey
-ALTER TABLE "DisputeApproval" ADD CONSTRAINT "DisputeApproval_disputeId_fkey" FOREIGN KEY ("disputeId") REFERENCES "Dispute"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 

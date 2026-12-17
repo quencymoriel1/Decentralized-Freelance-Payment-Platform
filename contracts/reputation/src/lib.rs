@@ -172,6 +172,22 @@ impl ReputationContract {
         Ok(())
     }
 
+    /// Read the configured admin address (view).
+    pub fn get_admin(env: Env) -> Result<Address, ReputationError> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(ReputationError::NotInitialized)
+    }
+
+    /// Read the trusted escrow contract (view).
+    pub fn escrow_contract(env: Env) -> Result<Address, ReputationError> {
+        env.storage()
+            .instance()
+            .get(&DataKey::EscrowContract)
+            .ok_or(ReputationError::NotInitialized)
+    }
+
     /// Submit a rating after a job completes.
     ///
     /// Verifies with the escrow contract that the job is completed and that the

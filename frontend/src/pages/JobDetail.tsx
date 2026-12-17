@@ -516,6 +516,10 @@ export default function JobDetail() {
   const symbol = asset?.symbol ?? "tokens";
   const unreleasedAmount =
     escrow?.milestones.reduce((acc, m) => acc + (m.amount - m.released_amount), 0n) ?? 0n;
+  // Terminal escrow refunds (expiry / dispute timeout) settle every milestone
+  // on-chain; the escrow status is the authoritative signal for that, so no
+  // milestone may be presented as payable or reclaimable afterwards.
+  const isRefunded = escrow?.status === "Refunded";
 
   const isClient = publicKey !== null && escrow?.client === publicKey;
   const isFreelancer = publicKey !== null && escrow?.freelancer === publicKey;
@@ -534,7 +538,8 @@ export default function JobDetail() {
 
   // Dispute action state always keys off the confirmed on-chain dispute id,
   // never the escrow id (issue #511).
-  const isPanelArbitrator = publicKey !== null && panelArbitrators.includes(publicKey);
+  const isPanelArbitrator =
+    publicKey !== null && panelArbitrators !== null && panelArbitrators.includes(publicKey);
   const approvePending =
     confirmedOnChainDisputeId !== null &&
     isPending("dispute", confirmedOnChainDisputeId.toString());
@@ -769,7 +774,7 @@ export default function JobDetail() {
     if (!publicKey) return;
     setSplitSuccessNote(null);
     setSplitError(null);
-    if (!panelArbitrators.includes(publicKey)) {
+    if (!panelArbitrators || !panelArbitrators.includes(publicKey)) {
       setSplitError("Only an arbitrator panel member can approve a split.");
       return;
     }
@@ -809,7 +814,7 @@ export default function JobDetail() {
     setResolveError(null);
     setResolveNote(null);
 
-    if (!panelArbitrators.includes(publicKey)) {
+    if (!panelArbitrators || !panelArbitrators.includes(publicKey)) {
       setResolveError("Only an arbitrator panel member can finalize this dispute.");
       return;
     }
@@ -1085,6 +1090,12 @@ export default function JobDetail() {
               <> <StatusBadge status={offChainJob.verificationSource ?? "Verified Grant"} /></>
             )}
           </p>
+          {isRefunded && (
+            <p className="muted" data-testid="escrow-refunded-note">
+              This escrow was refunded. All unreleased milestone amounts were returned to the
+              client and are no longer payable or reclaimable.
+            </p>
+          )}
           <p>
             Client: <AddressField address={escrow.client} label="Client address" qr />
             {isClient && " (you)"}
@@ -1109,6 +1120,11 @@ export default function JobDetail() {
                   ? Math.min(100, Math.round((Number(m.released_amount) / Number(m.amount)) * 100))
                   : 0;
               const isPartialOpen = partialMilestoneIndex === i;
+              // A milestone is settled once released, or once the escrow itself
+              // was terminally refunded (its unreleased remainder went back to
+              // the client, so nothing is outstanding).
+              const isRefundedMilestone = isRefunded && !m.released;
+              const isSettled = m.released || isRefunded;
 
               return (
                 <li key={i} style={{ marginBottom: "1.25rem" }}>
@@ -1117,11 +1133,16 @@ export default function JobDetail() {
                     <FiatEstimate amount={fromBaseUnits(m.amount, decimals)} asset={symbol} /> —{" "}
                     {m.released
                       ? "released"
-                      : `${fromBaseUnits(m.released_amount, decimals)} released, ${fromBaseUnits(
-                          remaining,
-                          decimals,
-                        )} remaining`}{" "}
-                    {!m.released && m.deadline > 0n && (
+                      : isRefundedMilestone
+                        ? `${fromBaseUnits(m.released_amount, decimals)} released, ${fromBaseUnits(
+                            remaining,
+                            decimals,
+                          )} refunded`
+                        : `${fromBaseUnits(m.released_amount, decimals)} released, ${fromBaseUnits(
+                            remaining,
+                            decimals,
+                          )} remaining`}{" "}
+                    {!isSettled && m.deadline > 0n && (
                       <span className="muted">
                         · due{" "}
                         <time
@@ -1136,7 +1157,7 @@ export default function JobDetail() {
                             )} left)`}
                       </span>
                     )}{" "}
-                    {isClient && isActive && !m.released && (
+                    {isClient && isActive && !isSettled && (
                       <>
                         <button
                           disabled={isPending("release", `${escrowId}:${i}`)}
@@ -1205,10 +1226,13 @@ export default function JobDetail() {
                     </progress>
                     <div style={{ fontSize: "0.8rem", color: "var(--muted, #64748b)" }}>
                       {pct}% released ({fromBaseUnits(m.released_amount, decimals)} / {fromBaseUnits(m.amount, decimals)} {symbol})
+                      {isRefundedMilestone && (
+                        <> · {fromBaseUnits(remaining, decimals)} {symbol} refunded to client</>
+                      )}
                     </div>
                   </div>
 
-                  {isClient && isActive && !m.released && isPartialOpen && (
+                  {isClient && isActive && !isSettled && isPartialOpen && (
                     <form
                       noValidate
                       onSubmit={(e) => {
@@ -1338,7 +1362,7 @@ export default function JobDetail() {
                     </ul>
                   )}
 
-                  {isFreelancer && isActive && !m.released && (
+                  {isFreelancer && isActive && !isSettled && (
                     <div style={{ marginTop: "0.5rem" }}>
                       <button
                         type="button"
@@ -1643,34 +1667,7 @@ export default function JobDetail() {
                   </div>
                 )}
 
-                <div className="dispute-voting-progress">
-                  <p>
-                    <strong>Approval Progress:</strong>{" "}
-                    <span className="badge badge-active">
-                      {disputeRecord?.status === "Resolved" || (disputeRecord?.status === "UnderReview" && disputeThreshold === 1)
-                        ? `${disputeThreshold} of ${disputeThreshold} approvals`
-                        : `${disputeRecord?.status === "UnderReview" ? 1 : 0} of ${disputeThreshold} approvals required`}
-                    </span>{" "}
-                    ({disputeThreshold} of {panelArbitrators.length > 0 ? panelArbitrators.length : 1} panel members required)
-                  </p>
-                  <progress
-                    value={
-                      disputeRecord?.status === "Resolved" || (disputeRecord?.status === "UnderReview" && disputeThreshold === 1)
-                        ? disputeThreshold
-                        : disputeRecord?.status === "UnderReview"
-                        ? 1
-                        : 0
-                    }
-                    max={disputeThreshold}
-                    style={{ width: "100%", height: "8px" }}
-                  />
-                </div>
-
-                {disputeRecord?.status === "Resolved" && (
-                  <p className="alert alert-success" role="status">
-                    Resolution threshold reached ({disputeThreshold} of {disputeThreshold} approvals). Dispute resolution confirmed.
-                  </p>
-                ) : panelError ? (
+                {panelError ? (
                   <div role="alert" className="alert alert-error">
                     Could not read arbitration panel configuration: {panelError}{" "}
                     <button
@@ -1929,6 +1926,8 @@ export default function JobDetail() {
                     </>
                   )}
                 </div>
+                      </>
+                    ) : null}
               </div>
 
               {/* Notes and attachments the parties submitted (#78). The
@@ -2091,8 +2090,8 @@ export default function JobDetail() {
               }
               description={
                 confirmReclaimType === "disputed"
-                  ? "The dispute timelock has elapsed without arbitrator resolution. Confirming will close the escrow, permanently refund all unreleased funds back to your wallet, and mark the job as refunded."
-                  : "This escrow has passed its on-chain safety expiration date. Confirming will close the job permanently and return all unreleased escrowed funds to your wallet."
+                  ? "The dispute timelock has elapsed without arbitrator resolution. Confirming will close the escrow, permanently refund all unreleased funds back to your wallet, and mark every unreleased milestone as refunded."
+                  : "This escrow has passed its on-chain safety expiration date. Confirming will close the job permanently, return all unreleased escrowed funds to your wallet, and mark every unreleased milestone as refunded."
               }
               amount={formatAmount(unreleasedAmount, decimals)}
               assetSymbol={symbol}
@@ -2123,7 +2122,7 @@ export default function JobDetail() {
             <ConfirmModal
               isOpen={true}
               title="Confirm Milestone Reclaim"
-              description={`Milestone ${confirmMilestoneReclaim + 1}'s deadline has passed. Confirming refunds its unreleased balance to your wallet and closes that milestone; anything already released stays with the freelancer.`}
+              description={`Milestone ${confirmMilestoneReclaim + 1}'s deadline has passed. Confirming refunds its unreleased balance to your wallet and marks that milestone as refunded; anything already released stays with the freelancer.`}
               amount={formatAmount(
                 escrow.milestones[confirmMilestoneReclaim].amount -
                   escrow.milestones[confirmMilestoneReclaim].released_amount,

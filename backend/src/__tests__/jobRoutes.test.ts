@@ -89,7 +89,7 @@ describe("GET /api/jobs: valid filters", () => {
     const res = await list("?status=ACTIVE");
 
     expect(res.status).toBe(200);
-    expect(args().where).toEqual({ status: "ACTIVE" });
+    expect(args().where).toEqual({ status: "ACTIVE", archivedAt: null });
   });
 
   it("accepts every known status", async () => {
@@ -107,7 +107,7 @@ describe("GET /api/jobs: valid filters", () => {
       h.job.findMany.mockClear();
       const res = await list(`?status=${status}`);
       expect(res.status).toBe(200);
-      expect(args().where).toEqual({ status });
+      expect(args().where).toEqual({ status, archivedAt: null });
     }
   });
 
@@ -122,6 +122,7 @@ describe("GET /api/jobs: valid filters", () => {
     await list("?client=GCLIENT&freelancer=GFREELANCER");
 
     expect(args().where).toEqual({
+      archivedAt: null,
       status: { not: "CANCELLED" },
       client: { stellarAddress: "GCLIENT" },
       freelancer: { stellarAddress: "GFREELANCER" },

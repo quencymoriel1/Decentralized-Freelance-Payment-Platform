@@ -74,8 +74,16 @@ maintained against the code on `main` and distinguishes what the contracts
   so an indexer outage longer than that window leaves a permanent, logged gap
   in the mirrored state, and dead letters are replayed by hand, not
   automatically. Treat the chain as the source of truth.
-- **USDC is not yet configured on testnet** (the demo uses the XLM SAC;
-  `usdc_contract_id` is empty in `deployments/testnet.json`).
+- **Asset configuration is explicit, not inferred from the network.**
+  `DEFAULT_ASSET` (`USDC` by default) must point at a configured SAC contract
+  id; the testnet manifest and deployment defaults use Circle's canonical USDC
+  SAC (`GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5`) alongside the
+  native XLM SAC, and `backend` / `frontend` fail fast or disable the option when
+  the configured default asset has no contract id. What remains limited: the
+  SAC contract ids are operator-supplied trust anchors — neither app checks the
+  token's issuer or on-chain symbol/decimals before a build, and non-canonical
+  or mock assets require explicit configuration (testnet-only; never use
+  real-fund issuers here).
 
 To re-verify these claims against the code:
 
@@ -84,5 +92,7 @@ grep -rn "DataKey::Arbitrators\|DataKey::Threshold" contracts/dispute/src/lib.rs
 grep -n "reclaim_after_dispute_timeout\|dispute_deadline" contracts/escrow/src/lib.rs
 grep -n "IndexerCursor\|IndexerDeadLetter" backend/src/indexer.ts
 grep -n "threshold" scripts/deploy_testnet.sh
-grep -n "usdc_contract_id" deployments/testnet.json
+grep -n "usdc_contract_id\|default_asset" deployments/testnet.json
+node scripts/verify_deployment.mjs --manifest deployments/testnet.json
+grep -n "DEFAULT_ASSET" backend/src/lib/configSchema.ts frontend/src/lib/assets.ts
 ```

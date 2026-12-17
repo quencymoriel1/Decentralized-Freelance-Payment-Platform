@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useWallet } from "../hooks/wallet-context";
 import {
@@ -10,6 +10,21 @@ import {
   type NotificationApi,
 } from "../lib/api";
 
+const visuallyHidden: React.CSSProperties = {
+  position: "absolute",
+  width: "1px",
+  height: "1px",
+  padding: 0,
+  margin: "-1px",
+  overflow: "hidden",
+  clip: "rect(0, 0, 0, 0)",
+  whiteSpace: "nowrap",
+  border: 0,
+};
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), a[href], input:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export default function NotificationsBell() {
   const { publicKey, signMessage } = useWallet();
   const [notifications, setNotifications] = useState<NotificationApi[]>([]);
@@ -17,8 +32,19 @@ export default function NotificationsBell() {
   const [isOpen, setIsOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const dropdownRef = useRef<HTMLDivElement>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const loadSeqRef = useRef(0);
+  const panelId = useId();
+  const headingId = useId();
+
+  const closeAndReturnFocus = useCallback(() => {
+    setIsOpen(false);
+    // Restore keyboard focus to the trigger that opened the panel.
+    triggerRef.current?.focus();
+  }, []);
 
   const getValidToken = useCallback(async (): Promise<string | null> => {
     if (!publicKey) return null;
@@ -68,6 +94,7 @@ export default function NotificationsBell() {
     setNotifications([]);
     setUnreadCount(0);
     setError(null);
+    setActionError(null);
     setLoading(false);
     if (publicKey) {
       void loadNotifications();
@@ -84,10 +111,28 @@ export default function NotificationsBell() {
     }
   }, [publicKey, loadNotifications]);
 
-  // Close dropdown on outside click
+  // Move focus into the panel when it opens, and handle Escape + Tab order.
+  useEffect(() => {
+    if (!isOpen) return;
+
+    panelRef.current?.focus();
+
+    function handleDocumentKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeAndReturnFocus();
+      }
+    }
+
+    document.addEventListener("keydown", handleDocumentKeyDown);
+    return () => document.removeEventListener("keydown", handleDocumentKeyDown);
+  }, [isOpen, closeAndReturnFocus]);
+
+  // Close dropdown on outside click (and release the document listener).
   useEffect(() => {
     function handleClickOutside(e: MouseEvent) {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setIsOpen(false);
       }
     }
@@ -97,10 +142,40 @@ export default function NotificationsBell() {
     }
   }, [isOpen]);
 
+  function handlePanelKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (e.key !== "Tab") return;
+    const panel = panelRef.current;
+    if (!panel) return;
+    const focusables = Array.from(
+      panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+    ).filter((el) => el.tabIndex !== -1);
+    if (focusables.length === 0) {
+      e.preventDefault();
+      panel.focus();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (e.shiftKey) {
+      if (active === first || active === panel) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (active === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
   const handleMarkAsRead = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    setActionError(null);
     const token = await getValidToken();
-    if (!token) return;
+    if (!token) {
+      setActionError("Reconnect your wallet to update notifications.");
+      return;
+    }
     try {
       await markNotificationRead(token, id);
       setNotifications((prev) =>
@@ -108,31 +183,54 @@ export default function NotificationsBell() {
       );
       setUnreadCount((prev) => Math.max(0, prev - 1));
     } catch (err) {
-      console.warn("Failed to mark notification read:", err);
+      const message = err instanceof Error ? err.message : String(err);
+      setActionError(`Could not mark the notification as read: ${message}`);
     }
   };
 
   const handleMarkAllRead = async () => {
+    setActionError(null);
     const token = await getValidToken();
-    if (!token) return;
+    if (!token) {
+      setActionError("Reconnect your wallet to update notifications.");
+      return;
+    }
     try {
       await markAllNotificationsRead(token);
       setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
       setUnreadCount(0);
     } catch (err) {
-      console.warn("Failed to mark all notifications read:", err);
+      const message = err instanceof Error ? err.message : String(err);
+      setActionError(`Could not mark all notifications as read: ${message}`);
     }
   };
 
   if (!publicKey) return null;
 
+  const liveMessage = actionError
+    ? actionError
+    : error
+      ? `Error loading notifications: ${error}`
+      : loading
+        ? "Loading notifications"
+        : unreadCount > 0
+          ? `${unreadCount} unread notification${unreadCount === 1 ? "" : "s"}`
+          : "No unread notifications";
+
   return (
-    <div className="notifications-bell-container" ref={dropdownRef} style={{ position: "relative" }}>
+    <div
+      className="notifications-bell-container"
+      ref={containerRef}
+      style={{ position: "relative" }}
+    >
       <button
         type="button"
+        ref={triggerRef}
         className="notifications-bell-btn"
         aria-label={`Notifications${unreadCount > 0 ? ` (${unreadCount} unread)` : ""}`}
+        aria-haspopup="dialog"
         aria-expanded={isOpen}
+        aria-controls={panelId}
         onClick={() => setIsOpen((prev) => !prev)}
         style={{
           background: "none",
@@ -148,6 +246,7 @@ export default function NotificationsBell() {
         {unreadCount > 0 && (
           <span
             className="notifications-badge"
+            aria-hidden="true"
             style={{
               position: "absolute",
               top: "-6px",
@@ -165,9 +264,20 @@ export default function NotificationsBell() {
         )}
       </button>
 
+      <div role="status" aria-live="polite" aria-atomic="true" style={visuallyHidden}>
+        {liveMessage}
+      </div>
+
       {isOpen && (
         <div
+          id={panelId}
+          role="dialog"
+          aria-modal="false"
+          aria-labelledby={headingId}
+          tabIndex={-1}
+          ref={panelRef}
           className="notifications-dropdown"
+          onKeyDown={handlePanelKeyDown}
           style={{
             position: "absolute",
             right: 0,
@@ -194,7 +304,9 @@ export default function NotificationsBell() {
               marginBottom: "8px",
             }}
           >
-            <strong style={{ fontSize: "14px" }}>Notifications</strong>
+            <strong id={headingId} style={{ fontSize: "14px" }}>
+              Notifications
+            </strong>
             {unreadCount > 0 && (
               <button
                 type="button"
@@ -220,16 +332,55 @@ export default function NotificationsBell() {
           )}
 
           {error && (
-            <p style={{ margin: "8px 0", color: "#e53e3e", fontSize: "12px" }}>{error}</p>
+            <div
+              role="alert"
+              style={{
+                margin: "8px 0",
+                color: "#c53030",
+                fontSize: "12px",
+                display: "flex",
+                gap: "8px",
+                alignItems: "center",
+                flexWrap: "wrap",
+              }}
+            >
+              <span>{error}</span>
+              <button
+                type="button"
+                onClick={() => void loadNotifications()}
+                disabled={loading}
+                aria-busy={loading}
+                style={{
+                  background: "none",
+                  border: "1px solid #c53030",
+                  borderRadius: "4px",
+                  color: "#c53030",
+                  fontSize: "11px",
+                  cursor: "pointer",
+                  padding: "2px 6px",
+                }}
+              >
+                Retry
+              </button>
+            </div>
           )}
 
-          {!loading && notifications.length === 0 && (
+          {actionError && (
+            <p role="alert" style={{ margin: "8px 0", color: "#c53030", fontSize: "12px" }}>
+              {actionError}
+            </p>
+          )}
+
+          {!loading && !error && notifications.length === 0 && (
             <p style={{ margin: "16px 0", textAlign: "center", color: "#718096", fontSize: "13px" }}>
               No notifications yet.
             </p>
           )}
 
-          <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>
+          <ul
+            aria-label="Notifications list"
+            style={{ listStyle: "none", margin: 0, padding: 0 }}
+          >
             {notifications.map((n) => (
               <li
                 key={n.id}
@@ -245,11 +396,13 @@ export default function NotificationsBell() {
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
                   <span style={{ fontWeight: n.read ? "normal" : "bold", color: "#2d3748" }}>
                     {n.title}
+                    {!n.read && <span style={visuallyHidden}> (unread)</span>}
                   </span>
                   {!n.read && (
                     <button
                       type="button"
                       aria-label="Mark as read"
+                      title={`Mark "${n.title}" as read`}
                       onClick={(e) => void handleMarkAsRead(n.id, e)}
                       style={{
                         background: "none",

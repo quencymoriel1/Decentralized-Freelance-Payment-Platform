@@ -72,18 +72,18 @@ Honest snapshot of what works today (see [`docs/TESTNET.md`](./docs/TESTNET.md) 
 | `escrow` contract | ✅ Complete — milestones (editable before funding, partial releases), expiry refunds, validated inputs, TTL, events |
 | `dispute` contract | ✅ Complete — verified raise, M-of-N arbitrator panel, resolution that calls back into escrow, dispute timelock |
 | `reputation` contract | ✅ Complete — escrow-verified 1–5 ratings, amount-weighted aggregates, per-escrow anti-spam (`docs/REPUTATION.md`) |
-| Contract tests | ✅ 158 tests: 155 unit tests (escrow 82, dispute 47, reputation 26) covering every state transition and failure path, plus 3 end-to-end tests in `contracts/dispute/tests/full_flow.rs` that drive escrow + dispute + reputation together |
-| Backend tests | ✅ 681 tests |
-| Frontend tests | ✅ 515 tests (Vitest + Testing Library) — pages, components and lib helpers |
+| Contract tests | ✅ 206 tests: 203 unit tests (escrow 124, dispute 53, reputation 26) covering every state transition and failure path, plus 3 end-to-end tests in `contracts/dispute/tests/full_flow.rs` that drive escrow + dispute + reputation together |
+| Backend tests | ✅ 910 tests |
+| Frontend tests | ✅ 662 tests (Vitest + Testing Library) — pages, components and lib helpers |
 | Testnet deployment | ✅ Deployed and initialized (ids in [`deployments/testnet.json`](./deployments/testnet.json)) |
 | Frontend | 🟡 Functional MVP — connect Freighter or LOBSTR, create/fund a job, release milestones, view status, open a dispute, rate the counterparty, read reputation, browse a profile's job history and ratings, export an escrow receipt |
 | Backend API | ✅ Routes + auth implemented; contract-event indexer syncs DB state from Soroban RPC, with a dead-letter table for events it cannot apply |
 | Job discovery / filtering | ✅ Dashboard lists jobs with status + skill-tag filters and pagination (from the backend API) |
 | Multi-arbitrator / timelocked disputes | ✅ Panel with a timelock escape hatch from `Disputed` (see [`docs/DISPUTES.md`](./docs/DISPUTES.md)) |
 | Dispute resolution authorization | ✅ `POST /api/disputes/:id/resolve` requires membership in the on-chain arbitrator panel (read from the dispute contract; `ARBITRATOR_ADDRESSES` is only the fallback), and fails closed when the panel is empty |
-| Assets beyond USDC | ✅ Registry with USDC + XLM (`docs/ASSETS.md`); any SAC can be registered |
+| Assets | ✅ Explicit asset config (`docs/ASSETS.md`): canonical testnet USDC SAC is the default, canonical XLM SAC is the alternative; custom SACs are supported explicitly |
 | Wallet auth | ✅ SEP-53 message signing verified server-side, with single-use nonces persisted in PostgreSQL |
-| USDC configuration | ❌ Not wired on testnet yet — the demo uses the XLM SAC |
+| USDC configuration | ✅ Canonical testnet USDC SAC is configured by default in the manifest, backend, frontend and demo; startup/config validation fails fast when the default asset has no contract |
 | Security audit | ❌ Not audited |
 
 Scoped work is tracked in the [issue tracker](https://github.com/vatal-system/Decentralized-Freelance-Payment-Platform/issues); design notes for issues #2-#18 live in [`docs/wave-issues/`](./docs/wave-issues/).
@@ -187,7 +187,7 @@ return an **unsigned XDR** for the client to sign, and never a key.
 
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
-| `GET` | `/health` | — | Liveness probe (used by the container health check) |
+| `GET` | `/health` | — | Liveness/readiness dependency probe (db, indexer, rpc, optional replication/reconciliation); inspect status/body, not only HTTP 200 |
 | `GET` | `/api/users/challenge` | — | Issue a single-use nonce for SEP-53 signing |
 | `POST` | `/api/users/auth` | — | Verify the signed message, return a JWT |
 | `GET` | `/api/users/:address` | — | Public profile |
@@ -368,7 +368,7 @@ backend/              Express API, Prisma schema + migrations, event indexer
   prisma/migrations/  Committed SQL migrations, applied on container start
 frontend/             React app, Vitest config, vercel.json
 deployments/          testnet.json — machine-readable record of the live contracts
-scripts/              deploy_testnet.sh, demo_testnet.sh
+scripts/              deploy_testnet.sh, verify_deployment.mjs, preflight.mjs, check_docs.mjs, smoke_test.sh, demo_testnet.sh
 docs/                 EVENTS, ASSETS, DISPUTES, REPUTATION, TESTNET, DEPLOYMENT, CONTRACT_COVERAGE, LOAD_TESTING, SLO_MONITORING, wave-issues/
 render.yaml           Render Blueprint for the backend API
 docker-compose.yml    One-command local stack (Postgres + API + frontend)
@@ -398,7 +398,8 @@ image — compose forwards the whole set (`VITE_NETWORK`, `VITE_API_URL`,
 ```bash
 VITE_API_URL=https://api.example.com \
 VITE_ESCROW_CONTRACT_ID=C... \
-VITE_XLM_CONTRACT_ID=CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC \
+VITE_USDC_CONTRACT_ID=CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA \
+  VITE_XLM_CONTRACT_ID=CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC \
   docker compose up --build
 ```
 
@@ -407,9 +408,10 @@ table below; Vite inlines them, so changing one means rebuilding the image.
 
 The backend service receives the three contract ids the indexer subscribes to —
 `ESCROW_CONTRACT_ID`, `DISPUTE_CONTRACT_ID` and `REPUTATION_CONTRACT_ID` — plus
-the `XLM_CONTRACT_ID` / `USDC_CONTRACT_ID` SACs. They default to the deployment
-recorded in `deployments/testnet.json`, so the indexer runs in the local stack
-without extra setup. To follow a redeploy, pass the ids printed by
+the canonical `USDC_CONTRACT_ID` / `XLM_CONTRACT_ID` SACs and
+`DEFAULT_ASSET=USDC`. They default to the deployment recorded in
+`deployments/testnet.json`, so the indexer runs in the local stack without extra
+setup. To follow a redeploy, pass the ids printed by
 `scripts/deploy_testnet.sh` through the environment:
 
 ```bash
@@ -467,8 +469,8 @@ not just a restart.
 | `VITE_REPUTATION_CONTRACT_ID` | ✅ | Deployed reputation contract |
 | `VITE_API_URL` | for hosted deploys | Backend origin; defaults to `http://localhost:3000` |
 | `VITE_READONLY_SOURCE` | only if your RPC requires it | Funded public key used to simulate public reads; unset uses a built-in secret-less key, so `/jobs/:id` and `/profile/:address` need no account. See [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) |
-| `VITE_XLM_CONTRACT_ID` | to pay in XLM | Testnet XLM SAC: `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC` |
-| `VITE_USDC_CONTRACT_ID` | to pay in USDC | Empty until a USDC SAC is configured on testnet |
+| `VITE_XLM_CONTRACT_ID` | optional (XLM) | Canonical testnet XLM SAC: `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`. Unset falls back to this on testnet; explicit `""` disables XLM |
+| `VITE_USDC_CONTRACT_ID` | default asset | Canonical testnet USDC SAC: `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA` (symbol `USDC`, 7 decimals). Unset falls back to this on testnet; explicit `""` disables USDC and the post-job UI prompts for configuration |
 
 ### Backend (`backend/.env`)
 
@@ -482,8 +484,9 @@ not just a restart.
 | `ESCROW_CONTRACT_ID` | ✅ | Without it the indexer logs `No contract IDs configured` and does nothing. `docker compose` defaults it to the testnet deployment in `deployments/testnet.json` |
 | `DISPUTE_CONTRACT_ID` | ✅ | As above |
 | `REPUTATION_CONTRACT_ID` | ✅ | As above |
-| `XLM_CONTRACT_ID` | to pay in XLM | Testnet XLM SAC |
-| `USDC_CONTRACT_ID` | to pay in USDC | Empty until USDC is configured |
+| `USDC_CONTRACT_ID` | ✅ (when `DEFAULT_ASSET=USDC`) | Canonical testnet USDC SAC. The default asset must have a valid contract id in every environment; all configured contract ids must be distinct |
+| `XLM_CONTRACT_ID` | when using XLM | Canonical testnet XLM SAC (required when `DEFAULT_ASSET=XLM`) |
+| `DEFAULT_ASSET` | — | `USDC` (default) or `XLM`; used when job creation omits `asset`. Startup and preflight fail fast if it has no contract id; job creation returns 400 for an unconfigured asset |
 | `ARBITRATOR_ADDRESSES` | for dispute resolution | Fallback panel for `POST /api/disputes/:id/resolve`, used when no `DISPUTE_CONTRACT_ID` is set or the on-chain panel cannot be read (the on-chain `arbitrators()` list is authoritative otherwise). **An empty panel disables the route** — it fails closed |
 | `CORS_ORIGIN` | for production | Comma-separated browser origins allowed to call the API. Production requires explicit `https://` origins (empty, `*`, `http://` and localhost are rejected at startup) |
 | `INDEXER_POLL_INTERVAL_MS` | — | Defaults to `5000` |
@@ -503,27 +506,29 @@ environment before serving and prints every problem (never secret values).
 Run the same checks manually with `cd backend && npm run preflight` (add
 `-- --on-chain` to compare contract pointers with the chain) or validate deploy
 outputs with `node scripts/preflight.mjs --env-file backend/.env.contracts
---deployments deployments/testnet.json --require-network testnet`. In
-production, stale contract IDs and on-chain configuration drift also stop
-startup.
+--deployments deployments/testnet.json --require-network testnet --profile testnet`.
+Manifest schema/evidence can be checked with
+`node scripts/verify_deployment.mjs --manifest deployments/testnet.json`.
+In production, stale contract IDs, missing default-asset contracts, mismatched
+SAC metadata and on-chain configuration drift also stop startup.
 
 ## Testing
 
 ```bash
-# Contracts — 135 tests (132 unit + 3 integration)
+# Contracts — 206 tests (203 unit + 3 integration)
 cd contracts
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 stellar contract build          # requires stellar-cli v25.2.0+
 
-# Backend — 681 tests
+# Backend — 910 tests
 cd backend
 npx prisma generate
 npx tsc --noEmit
 npm run test:coverage
 
-# Frontend — 467 tests
+# Frontend — 662 tests
 cd frontend
 npm run lint
 npx tsc --noEmit
@@ -583,10 +588,15 @@ Full checklist, environment tables, and post-deploy verification queries:
 
 For mainnet launches, multi-sig admin governance, high-availability RPC failover, and live deployment verification:
 - **Production Runbook:** Complete step-by-step launch and emergency recovery runbook in [`docs/PRODUCTION_RUNBOOK.md`](./docs/PRODUCTION_RUNBOOK.md).
-- **Automated Smoke Tests:** Execute post-deployment health, indexer, contract drift, and CORS checks:
+- **Automated Smoke Tests:** Execute environment-aware post-deployment checks (health/readiness semantics, indexer freshness, manifest/contract readiness, SEP-53 auth with an ephemeral key, report-only build routes, docs exposure per environment, CORS/security headers):
   ```bash
-  ./scripts/smoke_test.sh --url https://api.yourdomain.com --cors https://app.yourdomain.com
+  # production expects API docs disabled (404)
+  ./scripts/smoke_test.sh --env production --url https://api.yourdomain.com \
+    --cors https://app.yourdomain.com --manifest deployments/testnet.json \
+    --env-file backend/.env.contracts
   ```
+  The script is documented in `--help`, never prints secrets, and exits `0`
+  (all required checks passed), `1` (failure), or `2` (usage/config error).
 
 | Pre-Flight Area | Requirement | Status |
 |---|---|---|
@@ -595,7 +605,7 @@ For mainnet launches, multi-sig admin governance, high-availability RPC failover
 | **Official SACs** | Mainnet Circle USDC (`CCW67...`) and Native XLM (`CAS3J...`) | Verified |
 | **Database Encryption** | PostgreSQL at-rest encryption and 7-day PITR backups | Verified |
 | **Contract Drift Sync** | Automated `verifyContractConfigurationSync()` assertion on boot | Automated |
-| **Smoke Suite** | Automated assertion of `/health`, indexer, and security headers | Automated |
+| **Smoke Suite** | Automated assertion of `/health` + `/ready` semantics, indexer freshness, contract readiness, SEP-53 auth, report-only build routes, docs exposure, CORS and security headers | Automated |
 
 ## Documentation
 
@@ -628,7 +638,11 @@ For mainnet launches, multi-sig admin governance, high-availability RPC failover
 - **Soroban RPC retains a rolling window (~7 days).** A fresh indexer starts just
   behind the chain tip rather than at genesis; a cursor older than the window is
   clamped, and the events in between are unrecoverable.
-- **USDC is not wired on testnet yet** — the demo pays with the XLM SAC.
+- **Asset configuration is explicit, not inferred from the network.** The
+  canonical testnet USDC SAC is the default and the canonical XLM SAC is
+  available for an XLM-only/local profile; the backend verifies configured asset
+  metadata on-chain at startup when RPC is reachable. Operators remain
+  responsible for trusting operator-supplied SAC ids on non-testnet profiles.
 - **Rating strength is not identity-aware.** Amount-weighting and per-escrow
   anti-spam raise the cost of farming, but a determined actor with many funded
   escrows can still inflate an aggregate.

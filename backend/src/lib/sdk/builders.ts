@@ -1,6 +1,28 @@
 import type { xdr } from "@stellar/stellar-sdk";
 import { scAddress, scI128, scString, scU32, scU64, milestonesToScVal } from "./scval";
 import type { CreateArgsInput, UpdateMilestonesArgsInput } from "./types";
+import { parseAmountToBaseUnits, assertI128 } from "../amounts";
+
+/**
+ * Monetary arguments are accepted as exact base-unit `bigint`s or as strict
+ * decimal strings (parsed with the asset's configured decimals). JS `number`
+ * inputs are rejected because they cannot represent values above 2^53 or
+ * preserve extra fractional precision.
+ */
+export type MonetaryInput = bigint | string;
+
+function toBaseUnits(value: MonetaryInput, decimals: number, label: string): bigint {
+  if (typeof value === "number") {
+    throw new Error(
+      `${label}: numeric amounts are not accepted; pass a decimal string or bigint base units`,
+    );
+  }
+  const baseUnits =
+    typeof value === "bigint"
+      ? value
+      : parseAmountToBaseUnits(value, decimals, label);
+  return assertI128(baseUnits, label);
+}
 
 /** `escrow.fund(escrow_id: u64)` */
 export function buildFundArgs(escrowId: number | bigint): xdr.ScVal[] {
@@ -19,9 +41,11 @@ export function buildReleaseMilestoneArgs(
 export function buildReleasePartialArgs(
   escrowId: number | bigint,
   milestoneIndex: number,
-  amount: number | bigint,
+  amount: MonetaryInput,
+  decimals: number,
 ): xdr.ScVal[] {
-  return [scU64(escrowId), scU32(milestoneIndex), scI128(amount)];
+  const baseUnits = toBaseUnits(amount, decimals, "release_partial amount");
+  return [scU64(escrowId), scU32(milestoneIndex), scI128(baseUnits)];
 }
 
 /** `escrow.reclaim_expired(escrow_id: u64)` */
@@ -89,9 +113,12 @@ export function buildRaiseArgs(
 export function buildApproveArgs(
   disputeId: number | bigint,
   arbitrator: string,
-  clientShareBaseUnits: bigint,
-  freelancerShareBaseUnits: bigint,
+  clientShare: MonetaryInput,
+  freelancerShare: MonetaryInput,
+  decimals: number,
 ): xdr.ScVal[] {
+  const clientShareBaseUnits = toBaseUnits(clientShare, decimals, "client share");
+  const freelancerShareBaseUnits = toBaseUnits(freelancerShare, decimals, "freelancer share");
   return [
     scU64(disputeId),
     scAddress(arbitrator),
@@ -103,9 +130,12 @@ export function buildApproveArgs(
 /** `dispute.arbitrate(dispute_id: u64, client_share: i128, freelancer_share: i128)` */
 export function buildArbitrateArgs(
   disputeId: number | bigint,
-  clientShareBaseUnits: bigint,
-  freelancerShareBaseUnits: bigint,
+  clientShare: MonetaryInput,
+  freelancerShare: MonetaryInput,
+  decimals: number,
 ): xdr.ScVal[] {
+  const clientShareBaseUnits = toBaseUnits(clientShare, decimals, "client share");
+  const freelancerShareBaseUnits = toBaseUnits(freelancerShare, decimals, "freelancer share");
   return [
     scU64(disputeId),
     scI128(clientShareBaseUnits),
@@ -114,20 +144,31 @@ export function buildArbitrateArgs(
 }
 
 /** `escrow.create(client: Address, freelancer: Address, token: Address, milestones: Vec<Milestone>, expiry: u64)` */
-export function buildCreateArgs(input: CreateArgsInput): xdr.ScVal[] {
+export function buildCreateArgs(input: CreateArgsInput, decimals: number): xdr.ScVal[] {
+  const milestones = input.milestones.map((milestone) => ({
+    ...milestone,
+    amount: toBaseUnits(milestone.amount, decimals, "milestone amount"),
+  }));
   return [
     scAddress(input.client),
     scAddress(input.freelancer),
     scAddress(input.token),
-    milestonesToScVal(input.milestones),
+    milestonesToScVal(milestones),
     scU64(input.expiry),
   ];
 }
 
 /** `escrow.update_milestones(escrow_id: u64, milestones: Vec<Milestone>)` */
-export function buildUpdateMilestonesArgs(input: UpdateMilestonesArgsInput): xdr.ScVal[] {
+export function buildUpdateMilestonesArgs(
+  input: UpdateMilestonesArgsInput,
+  decimals: number,
+): xdr.ScVal[] {
+  const milestones = input.milestones.map((milestone) => ({
+    ...milestone,
+    amount: toBaseUnits(milestone.amount, decimals, "milestone amount"),
+  }));
   return [
     scU64(input.escrowId),
-    milestonesToScVal(input.milestones),
+    milestonesToScVal(milestones),
   ];
 }

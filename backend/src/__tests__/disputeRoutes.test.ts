@@ -36,9 +36,10 @@ const ARBITRATOR = Keypair.random().publicKey();
 // The escrow contract is both the cross-call target and (here) the dispute
 // contract's own id.
 const ESCROW_CONTRACT = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+const DISPUTE_CONTRACT = "CA5GXR4LVH5DYGB2RZDFAM3VNJW6LQ5EKUKURSLZBJGAH7LFJAOHKSET";
 
 process.env.ESCROW_CONTRACT_ID = ESCROW_CONTRACT;
-process.env.DISPUTE_CONTRACT_ID = ESCROW_CONTRACT;
+process.env.DISPUTE_CONTRACT_ID = DISPUTE_CONTRACT;
 process.env.ARBITRATOR_ADDRESSES = ARBITRATOR;
 
 /** Every transaction the routes asked the chain to build, in order. */
@@ -459,7 +460,7 @@ describe("POST /api/disputes/:id/raise", () => {
     expect(res.body.xdr).toBe("assembled-xdr");
 
     expect(lastInvocation()).toEqual({
-      contract: ESCROW_CONTRACT,
+      contract: DISPUTE_CONTRACT,
       name: "raise",
       args: [
         7n,
@@ -801,7 +802,7 @@ describe("POST /api/disputes/:id/resolve", () => {
     expect(res.status).toBe(200);
     expect(res.body.xdr).toBe("assembled-xdr");
     expect(lastInvocation()).toEqual({
-      contract: ESCROW_CONTRACT,
+      contract: DISPUTE_CONTRACT,
       name: "arbitrate",
       // The on-chain dispute id the raise returned, and the split in stroops.
       args: [3n, 25_000_000n, 0n],
@@ -1246,7 +1247,7 @@ describe("POST /api/disputes/:id/approve", () => {
     expect(res.status).toBe(200);
     expect(res.body.xdr).toBe("assembled-xdr");
     expect(lastInvocation()).toEqual({
-      contract: ESCROW_CONTRACT,
+      contract: DISPUTE_CONTRACT,
       name: "approve",
       args: [3n, ARBITRATOR, 25_000_000n, 0n],
     });

@@ -15,6 +15,9 @@ import type { Server } from "node:http";
 import { Keypair } from "@stellar/stellar-sdk";
 import { SignJWT } from "jose";
 
+const logSpy = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }));
+vi.mock("../lib/logger", () => ({ logger: logSpy }));
+
 const CLIENT = Keypair.random().publicKey();
 const FREELANCER = Keypair.random().publicKey();
 const STRANGER = Keypair.random().publicKey();
@@ -43,9 +46,11 @@ beforeAll(async () => {
   const { messagesRouter } = await import("../routes/messages");
   const { errorHandler } = await import("../middleware/errorHandler");
   const { jsonReplacer } = await import("../lib/json");
+  const { requestLogger } = await import("../middleware/requestLogger");
 
   const app = express();
   app.set("json replacer", jsonReplacer);
+  app.use(requestLogger);
   app.use(express.json());
   app.use("/api/messages", messagesRouter);
   app.use(errorHandler);
@@ -352,6 +357,55 @@ describe("GET /api/messages/:jobId/stream (issue #250, hardened by #510)", () =>
     expect(await res.text()).not.toContain(token);
   });
 
+  it("rejects URL-encoded token query parameters with 401", async () => {
+    const token = await tokenFor(CLIENT);
+    for (const param of ["token", "access_token", "auth", "authorization", "api_key"]) {
+      const res = await fetch(
+        `${baseUrl}/api/messages/job_1/stream?${param}=${encodeURIComponent(token)}`,
+      );
+      expect(res.status).toBe(401);
+      expect(await res.text()).not.toContain(token);
+    }
+  });
+
+  it("accepts an Authorization header on the stream endpoint", async () => {
+    h.job.findUnique.mockResolvedValue(jobRow());
+    const controller = new AbortController();
+    const res = await fetch(`${baseUrl}/api/messages/job_1/stream`, {
+      headers: { Authorization: `Bearer ${await tokenFor(CLIENT)}` },
+      signal: controller.signal,
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    controller.abort();
+    try {
+      await res.body?.cancel();
+    } catch {
+      // Ignore abort error
+    }
+  });
+
+  it("never logs sensitive query values for stream requests", async () => {
+    const token = await tokenFor(CLIENT);
+    logSpy.info.mockClear();
+    logSpy.warn.mockClear();
+    logSpy.error.mockClear();
+
+    await fetch(`${baseUrl}/api/messages/job_1/stream?token=${encodeURIComponent(token)}`);
+    await fetch(
+      `${baseUrl}/api/messages/job_1/stream?access_token=${encodeURIComponent(token)}&limit=5`,
+    );
+
+    const logged = JSON.stringify([
+      ...logSpy.info.mock.calls,
+      ...logSpy.warn.mock.calls,
+      ...logSpy.error.mock.calls,
+    ]);
+    expect(logged).not.toContain(token);
+    // Non-sensitive correlation data is still logged.
+    expect(logged).toContain("/api/messages/job_1/stream");
+  });
+
   it("issues stream tickets only to job participants", async () => {
     h.job.findUnique.mockResolvedValue(jobRow());
     const stranger = await issueTicket("job_1", STRANGER);
@@ -374,6 +428,28 @@ describe("GET /api/messages/:jobId/stream (issue #250, hardened by #510)", () =>
     h.job.findUnique.mockResolvedValue(jobRow());
     const res = await fetch(`${baseUrl}/api/messages/job_1/stream?ticket=not-a-real-ticket`);
     expect(res.status).toBe(401);
+  });
+
+  it("never logs the stream ticket value", async () => {
+    h.job.findUnique.mockResolvedValue(jobRow());
+    const ticketRes = await issueTicket("job_1", CLIENT);
+    const ticket = ticketRes.body.ticket!;
+    logSpy.info.mockClear();
+    logSpy.warn.mockClear();
+    logSpy.error.mockClear();
+
+    const res = await fetch(
+      `${baseUrl}/api/messages/job_1/stream?ticket=${encodeURIComponent(ticket)}`,
+    );
+    expect(res.status).toBe(200);
+    res.body?.cancel().catch(() => {});
+
+    const logged = JSON.stringify([
+      ...logSpy.info.mock.calls,
+      ...logSpy.warn.mock.calls,
+      ...logSpy.error.mock.calls,
+    ]);
+    expect(logged).not.toContain(ticket);
   });
 
   it("establishes SSE stream, exchanges the ticket once, and receives real-time messages", async () => {

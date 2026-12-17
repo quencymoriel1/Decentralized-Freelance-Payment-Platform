@@ -343,4 +343,196 @@ describe("session revocation and token version invalidation (Issue #282)", () =>
     const body = (await res.json()) as { error?: { message?: string } };
     expect(body.error?.message).toContain("User not found");
   });
+
+  it("rejects the logged-out token permanently even after a subsequent login issues a new v0 token", async () => {
+    // Simulate logout-then-login: an old revoked row (v1) and a new row (v0)
+    // exist simultaneously. Row order must not matter.
+    const oldToken = await createToken(ADDRESS, 0);
+    mockSessions = [
+      {
+        id: "session-old",
+        userId: "user-123",
+        tokenVersion: 1,
+        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      },
+      {
+        id: "session-new",
+        userId: "user-123",
+        tokenVersion: 0,
+        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      },
+    ];
+
+    const oldRes = await fetch(`${baseUrl}/api/users/me`, {
+      headers: { Authorization: `Bearer ${oldToken}` },
+    });
+    expect(oldRes.status).toBe(401);
+
+    // Newly issued token (v0) must be accepted regardless of row ordering.
+    const newToken = await createToken(ADDRESS, 0);
+    const newRes = await fetch(`${baseUrl}/api/users/me`, {
+      headers: { Authorization: `Bearer ${newToken}` },
+    });
+    expect(newRes.status).toBe(200);
+
+    // Reverse the row order and re-verify determinism.
+    mockSessions.reverse();
+    const oldResReversed = await fetch(`${baseUrl}/api/users/me`, {
+      headers: { Authorization: `Bearer ${oldToken}` },
+    });
+    expect(oldResReversed.status).toBe(401);
+    const newResReversed = await fetch(`${baseUrl}/api/users/me`, {
+      headers: { Authorization: `Bearer ${newToken}` },
+    });
+    expect(newResReversed.status).toBe(200);
+  });
+
+  it("handles multiple concurrent login sessions deterministically", async () => {
+    mockSessions = [
+      {
+        id: "session-a",
+        userId: "user-123",
+        tokenVersion: 3,
+        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      },
+      {
+        id: "session-b",
+        userId: "user-123",
+        tokenVersion: 2,
+        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      },
+      {
+        id: "session-c",
+        userId: "user-123",
+        tokenVersion: 1,
+        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      },
+    ];
+
+    const v1 = await createToken(ADDRESS, 1);
+    const v2 = await createToken(ADDRESS, 2);
+    const v3 = await createToken(ADDRESS, 3);
+
+    // Only the highest active version is accepted.
+    expect(
+      (await fetch(`${baseUrl}/api/users/me`, { headers: { Authorization: `Bearer ${v1}` } })).status,
+    ).toBe(401);
+    expect(
+      (await fetch(`${baseUrl}/api/users/me`, { headers: { Authorization: `Bearer ${v2}` } })).status,
+    ).toBe(401);
+    expect(
+      (await fetch(`${baseUrl}/api/users/me`, { headers: { Authorization: `Bearer ${v3}` } })).status,
+    ).toBe(200);
+  });
+
+  it("rejects previously issued JWTs after account deletion leaves zero sessions", async () => {
+    const token = await createToken(ADDRESS, 0);
+    // DELETE /api/users/me removes all UserSession rows but leaves the user.
+    mockSessions = [];
+
+    const res = await fetch(`${baseUrl}/api/users/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it("rejects tokens when the only session row is expired", async () => {
+    const token = await createToken(ADDRESS, 0);
+    mockSessions = [
+      {
+        id: "session-expired",
+        userId: "user-123",
+        tokenVersion: 0,
+        expiresAt: new Date(Date.now() - 1000),
+      },
+    ];
+
+    const res = await fetch(`${baseUrl}/api/users/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it("optionalAuth rejects revoked tokens and accepts valid ones identically to verifyAuthToken", async () => {
+    const { optionalAuth, verifyAuthToken } = await import("../middleware/auth");
+
+    const buildApp = (middleware: typeof verifyAuthToken) => {
+      const app = express();
+      app.get("/probe", middleware, (req, res) => {
+        res.json({ user: req.user ?? null });
+      });
+      return app;
+    };
+
+    const listen = async (app: express.Express) => {
+      const srv = await new Promise<Server>((resolve) => {
+        const s = app.listen(0, "127.0.0.1", () => resolve(s));
+      });
+      const addr = srv.address();
+      if (addr === null || typeof addr === "string") throw new Error("no port assigned");
+      return { srv, url: `http://127.0.0.1:${addr.port}` };
+    };
+
+    const strict = await listen(buildApp(verifyAuthToken));
+    const optional = await listen(buildApp(optionalAuth));
+
+    try {
+      mockSessions = [
+        {
+          id: "session-1",
+          userId: "user-123",
+          tokenVersion: 1,
+          expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+        },
+      ];
+
+      const revoked = await createToken(ADDRESS, 0);
+      const valid = await createToken(ADDRESS, 1);
+
+      // Revoked token: verifyAuthToken -> 401, optionalAuth -> no user attached.
+      const strictRevoked = await fetch(`${strict.url}/probe`, {
+        headers: { Authorization: `Bearer ${revoked}` },
+      });
+      expect(strictRevoked.status).toBe(401);
+
+      const optionalRevoked = await fetch(`${optional.url}/probe`, {
+        headers: { Authorization: `Bearer ${revoked}` },
+      });
+      expect(optionalRevoked.status).toBe(200);
+      expect(((await optionalRevoked.json()) as { user: unknown }).user).toBeNull();
+
+      // Valid token: both attach the user.
+      const strictValid = await fetch(`${strict.url}/probe`, {
+        headers: { Authorization: `Bearer ${valid}` },
+      });
+      expect(strictValid.status).toBe(200);
+      expect(((await strictValid.json()) as { user: { stellarAddress?: string } }).user?.stellarAddress).toBe(
+        ADDRESS,
+      );
+
+      const optionalValid = await fetch(`${optional.url}/probe`, {
+        headers: { Authorization: `Bearer ${valid}` },
+      });
+      expect(optionalValid.status).toBe(200);
+      expect(((await optionalValid.json()) as { user: { stellarAddress?: string } }).user?.stellarAddress).toBe(
+        ADDRESS,
+      );
+
+      // Empty session set: both must reject (no user attached for optionalAuth).
+      mockSessions = [];
+      const strictEmpty = await fetch(`${strict.url}/probe`, {
+        headers: { Authorization: `Bearer ${valid}` },
+      });
+      expect(strictEmpty.status).toBe(401);
+
+      const optionalEmpty = await fetch(`${optional.url}/probe`, {
+        headers: { Authorization: `Bearer ${valid}` },
+      });
+      expect(optionalEmpty.status).toBe(200);
+      expect(((await optionalEmpty.json()) as { user: unknown }).user).toBeNull();
+    } finally {
+      await new Promise<void>((resolve) => strict.srv.close(() => resolve()));
+      await new Promise<void>((resolve) => optional.srv.close(() => resolve()));
+    }
+  });
 });

@@ -151,9 +151,15 @@ messagesRouter.post("/:jobId/stream-ticket", requireAuth, async (req, res, next)
 });
 
 // GET /api/messages/:jobId/stream (issue #250, hardened in #510)
+//
+// Authentication: either an `Authorization: Bearer <jwt>` header, or a
+// short-lived single-use stream ticket obtained from
+// POST /api/messages/:jobId/stream-ticket (passed as `?ticket=...`).
+// Long-lived bearer tokens in the query string (`?token=...`) are rejected
+// outright — they would otherwise be written to request logs and archives.
 messagesRouter.get("/:jobId/stream", async (req, res, next) => {
   try {
-    if (typeof req.query.token === "string") {
+    if (req.query.token !== undefined) {
       throw new AppError(
         401,
         "Query token authentication is no longer supported; request a short-lived stream ticket first",

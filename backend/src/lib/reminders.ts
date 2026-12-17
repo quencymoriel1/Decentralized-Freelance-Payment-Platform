@@ -10,11 +10,12 @@
  * unit-testable without a database (the same approach as `authNonce.ts`).
  *
  * Email: the acceptance criterion is "surfaced in-app, and by email where that is
- * implemented". Email is **not** implemented in this platform — the `User` model
- * stores no email address, so there is nobody to send to — and inventing one
- * would be a larger change than this issue. This module is the single place that
- * would gain a mailer: every reminder it produces names the job, the milestone
- * and the deadline, and is already addressed to a Stellar address.
+ * implemented". Email delivery *is* implemented for dispute/release/refund/
+ * proposal/assignment notifications (see `notifications.ts`, using the `User`
+ * model's verified email and opt-in flags), but milestone reminders are only
+ * surfaced in-app today. This module is pure and returns job/milestone/deadline
+ * data addressed by Stellar address; a reminder mailer would reuse the same
+ * verified-email/opt-in checks rather than reading users here.
  */
 
 /** How a deadline reads right now. */

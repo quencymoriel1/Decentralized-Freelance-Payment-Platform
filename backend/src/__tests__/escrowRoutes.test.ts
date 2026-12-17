@@ -31,7 +31,8 @@ const CLIENT = Keypair.random().publicKey();
 const ESCROW_CONTRACT = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
 
 process.env.ESCROW_CONTRACT_ID = ESCROW_CONTRACT;
-process.env.XLM_CONTRACT_ID = ESCROW_CONTRACT;
+process.env.XLM_CONTRACT_ID =
+  "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
 process.env.JWT_SECRET = "test_secret_that_is_at_least_32_chars_long!";
 
 /** Every transaction the routes asked the chain to build, in order. */
@@ -304,7 +305,7 @@ describe("POST /api/escrow/build/create — job asset", () => {
     expect(res.status).toBe(200);
     expect(h.buildCreateArgs).toHaveBeenCalledWith(
       expect.objectContaining({
-        token: ESCROW_CONTRACT,
+        token: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
         milestones: [{ amount: 1_000_000n, deadline: 2_000n }],
       }),
     );

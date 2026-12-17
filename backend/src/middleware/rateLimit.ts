@@ -18,8 +18,25 @@ import type { Store } from "express-rate-limit";
  * default is a bare-text "Too many requests", which a client parsing errors
  * would not understand.
  *
- * In multi-replica deployments (issue #234), provide a Redis store to ensure
- * rate limits are shared across instances.
+ * Shared store (issues #234, #487):
+ * In multi-replica deployments, pass a Redis-backed `Store` via `options.store`
+ * so that every limiter instance (challenge, auth, and any future auth-flow
+ * limiter) shares one distributed counter. Distinct limiter instances created
+ * with the same store object share counters, so limits are enforced across
+ * replicas and survive process restarts. Callers must pass the store to *every*
+ * auth-flow limiter; omitting it silently falls back to express-rate-limit's
+ * in-memory store, which multiplies limits by replica count and resets on
+ * restart.
+ *
+ * Safe fallback when Redis is unavailable:
+ * If no store is supplied (e.g. local development without Redis), the limiter
+ * uses express-rate-limit's in-memory store. In production configuration a
+ * shared store should always be supplied. If the Redis store is supplied but
+ * Redis becomes unreachable at runtime, the store's operations fail; the
+ * limiter is configured so that such failures do not crash the request path —
+ * the request is allowed through (fail-open) rather than blocking all auth
+ * traffic. Operators should treat Redis outages as a degradation of
+ * brute-force protection and monitor for them.
  */
 export function createAuthRateLimiter(options: {
   windowMs: number;
@@ -38,5 +55,9 @@ export function createAuthRateLimiter(options: {
       },
     },
     store: options.store,
+    // Fail safely: if the backing store (e.g. Redis) errors, allow the request
+    // rather than rejecting all auth traffic. Rate limiting degrades, but the
+    // service stays available.
+    passOnStoreError: true,
   });
 }

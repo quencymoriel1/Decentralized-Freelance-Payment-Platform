@@ -13,7 +13,7 @@ export interface Asset {
   symbol: string;
   /** Contract id of the SAC, injected at build time via Vite env. */
   contractId: string;
-  /** Number of decimal places the asset uses (USDC and XLM both use 7). */
+  /** Number of decimal places the asset uses, from canonical asset metadata. */
   decimals: number;
   /**
    * This asset's id in the fiat price feed (`lib/prices.ts`). Optional: an
@@ -22,17 +22,35 @@ export interface Asset {
   priceId?: string;
 }
 
+/**
+ * Parse a configured decimal count. Asset decimals are metadata, not a
+ * hardcoded assumption: they come from `VITE_<SYMBOL>_DECIMALS` (falling back
+ * to the canonical defaults below) and must be a non-negative integer.
+ */
+function parseDecimals(raw: string | undefined, fallback: number, symbol: string): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid decimals for ${symbol}: "${raw}" (expected a non-negative integer)`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value > 36) {
+    throw new Error(`Invalid decimals for ${symbol}: "${raw}" (out of range)`);
+  }
+  return value;
+}
+
 export const ASSETS: Asset[] = [
   {
     symbol: "USDC",
     contractId: import.meta.env.VITE_USDC_CONTRACT_ID ?? "",
-    decimals: 7,
+    decimals: parseDecimals(import.meta.env.VITE_USDC_DECIMALS, 7, "USDC"),
     priceId: "usd-coin",
   },
   {
     symbol: "XLM",
     contractId: import.meta.env.VITE_XLM_CONTRACT_ID ?? "",
-    decimals: 7,
+    decimals: parseDecimals(import.meta.env.VITE_XLM_DECIMALS, 7, "XLM"),
     priceId: "stellar",
   },
 ];
@@ -57,17 +75,71 @@ export function assetForContractId(contractId: string): Asset | null {
   return ASSETS.find((a) => a.contractId && a.contractId === contractId) ?? null;
 }
 
-/** Convert a human amount (e.g. `1.5`) into integer base units. */
-export function toBaseUnits(amount: number | string, decimals: number): bigint {
-  const value = typeof amount === "number" ? amount.toFixed(decimals) : amount;
-  const negative = value.trim().startsWith("-");
-  const [whole = "0", frac = ""] = value.trim().replace("-", "").split(".");
-  const padded = (frac + "0".repeat(decimals)).slice(0, decimals);
-  const raw = BigInt(`${whole || "0"}${padded}`);
-  return negative ? -raw : raw;
+/** Largest magnitude representable by a signed 128-bit integer. */
+export const MAX_I128 = (1n << 127n) - 1n;
+/** Smallest (most negative) value representable by a signed 128-bit integer. */
+export const MIN_I128 = -(1n << 127n);
+
+export class AmountParseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AmountParseError";
+  }
 }
 
-/** Convert integer base units back to a display number. */
+const DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
+
+/**
+ * Strictly parse a human decimal amount (e.g. `"1.5"`) into integer base units.
+ *
+ * - Accepts decimal strings only; JS numbers are rejected because they cannot
+ *   represent large or high-precision amounts exactly.
+ * - Rejects scientific notation (`1e7`), empty input, and malformed decimals.
+ * - Rejects inputs with more fractional digits than the asset supports instead
+ *   of silently truncating them.
+ * - Rejects values outside the signed 128-bit contract range.
+ */
+export function toBaseUnits(amount: string, decimals: number): bigint {
+  if (typeof amount !== "string") {
+    throw new AmountParseError("Amount must be provided as a decimal string");
+  }
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) {
+    throw new AmountParseError(`Invalid asset decimals: ${decimals}`);
+  }
+  const value = amount.trim();
+  if (value === "") {
+    throw new AmountParseError("Amount is required");
+  }
+  if (/[eE]/.test(value)) {
+    throw new AmountParseError("Scientific notation is not supported for amounts");
+  }
+  if (!DECIMAL_RE.test(value)) {
+    throw new AmountParseError(`Invalid amount: "${amount}"`);
+  }
+  const negative = value.startsWith("-");
+  const unsigned = value.replace(/^[+-]/, "");
+  const [wholeRaw = "", fracRaw = ""] = unsigned.split(".");
+  const whole = wholeRaw === "" ? "0" : wholeRaw;
+  if (fracRaw.length > decimals) {
+    throw new AmountParseError(
+      `Amount "${amount}" has ${fracRaw.length} fractional digits; asset supports at most ${decimals}`,
+    );
+  }
+  const padded = fracRaw.padEnd(decimals, "0");
+  const raw = BigInt(`${whole}${padded}`);
+  const signed = negative ? -raw : raw;
+  if (signed > MAX_I128 || signed < MIN_I128) {
+    throw new AmountParseError(`Amount "${amount}" exceeds the contract i128 range`);
+  }
+  return signed;
+}
+
+/**
+ * Convert integer base units back to a display number.
+ *
+ * @deprecated Lossy for large values or high-precision assets. Use
+ * `formatAmount` (exact decimal string) instead.
+ */
 export function fromBaseUnits(base: bigint, decimals: number): number {
   return Number(base) / 10 ** decimals;
 }

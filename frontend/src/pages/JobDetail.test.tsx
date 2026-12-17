@@ -1166,7 +1166,7 @@ describe("JobDetail partial milestone release (Issue #256)", () => {
       });
     });
   });
-
+});
 
 const ARBITRATOR = "GARB1";
 

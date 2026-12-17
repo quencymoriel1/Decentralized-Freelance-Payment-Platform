@@ -14,6 +14,7 @@ const VALID_PROD_ENV = {
   ESCROW_CONTRACT_ID: "CALNRFGMUI7MLNLWO445U2BSDENF6DENURHXXFFRT6PV5GSOQX7GZGP7",
   DISPUTE_CONTRACT_ID: "CB24TF5GPP7EA6VWK4KZWBHHSY6FWNV3DKOGSZSDK347EODGGNPN7IMF",
   REPUTATION_CONTRACT_ID: "CA5GXR4LVH5DYGB2RZDFAM3VNJW6LQ5EKUKURSLZBJGAH7LFJAOHKSET",
+  USDC_CONTRACT_ID: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
   XLM_CONTRACT_ID: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
   ENABLE_API_DOCS: "false",
 };
@@ -30,14 +31,63 @@ describe("configuration schema (issue #558)", () => {
     expect(result.success).toBe(true);
   });
 
-  it("accepts the existing minimal test environment", () => {
+  it("accepts the minimal test environment with the default asset configured", () => {
     const result = parseConfig({
       NODE_ENV: "test",
       DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/test",
       JWT_SECRET: "test_secret_that_is_at_least_32_chars_long!",
       SOROBAN_RPC_URL: "https://soroban-testnet.stellar.org",
+      USDC_CONTRACT_ID: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
     });
     expect(result.success).toBe(true);
+  });
+
+  it("fails fast when the default asset has no configured contract", () => {
+    const missingDefault = parseConfig({
+      NODE_ENV: "test",
+      DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/test",
+      JWT_SECRET: "test_secret_that_is_at_least_32_chars_long!",
+      SOROBAN_RPC_URL: "https://soroban-testnet.stellar.org",
+      XLM_CONTRACT_ID: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+    });
+    expect(missingDefault.success).toBe(false);
+    if (!missingDefault.success) {
+      expect(
+        missingDefault.errors.some(
+          (error) => error.path === "USDC_CONTRACT_ID" && /DEFAULT_ASSET=USDC/.test(error.message),
+        ),
+      ).toBe(true);
+    }
+
+    const xlmDefault = parseConfig({
+      NODE_ENV: "test",
+      DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/test",
+      JWT_SECRET: "test_secret_that_is_at_least_32_chars_long!",
+      SOROBAN_RPC_URL: "https://soroban-testnet.stellar.org",
+      DEFAULT_ASSET: "xlm",
+      XLM_CONTRACT_ID: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+    });
+    expect(xlmDefault.success).toBe(true);
+    if (xlmDefault.success) expect(xlmDefault.data.DEFAULT_ASSET).toBe("XLM");
+  });
+
+  it("rejects an unknown default asset and duplicate contract ids outside production", () => {
+    const base = {
+      NODE_ENV: "test",
+      DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/test",
+      JWT_SECRET: "test_secret_that_is_at_least_32_chars_long!",
+      SOROBAN_RPC_URL: "https://soroban-testnet.stellar.org",
+      USDC_CONTRACT_ID: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+    };
+    expect(errorPaths({ ...base, DEFAULT_ASSET: "DOGE" })).toContain("DEFAULT_ASSET");
+    const duplicate = parseConfig({
+      ...base,
+      XLM_CONTRACT_ID: base.USDC_CONTRACT_ID,
+    });
+    expect(duplicate.success).toBe(false);
+    if (!duplicate.success) {
+      expect(duplicate.errors.some((error) => /distinct/.test(error.message))).toBe(true);
+    }
   });
 
   it("parses only unambiguous booleans and rejects ambiguous values", () => {
@@ -105,7 +155,9 @@ describe("configuration schema (issue #558)", () => {
   it("requires critical contract and asset pointers and valid formats", () => {
     expect(errorPaths({ ...VALID_PROD_ENV, ESCROW_CONTRACT_ID: "" })).toContain("ESCROW_CONTRACT_ID");
     expect(errorPaths({ ...VALID_PROD_ENV, ESCROW_CONTRACT_ID: "GNOTACONTRACT" })).toContain("ESCROW_CONTRACT_ID");
-    expect(errorPaths({ ...VALID_PROD_ENV, XLM_CONTRACT_ID: "" })).toContain("USDC_CONTRACT_ID");
+    expect(errorPaths({ ...VALID_PROD_ENV, XLM_CONTRACT_ID: "" })).not.toContain("XLM_CONTRACT_ID");
+    expect(errorPaths({ ...VALID_PROD_ENV, USDC_CONTRACT_ID: "" })).toContain("USDC_CONTRACT_ID");
+    expect(errorPaths({ ...VALID_PROD_ENV, DEFAULT_ASSET: "XLM", XLM_CONTRACT_ID: "" })).toContain("XLM_CONTRACT_ID");
   });
 
   it("rejects duplicate contract IDs across fields", () => {

@@ -8,6 +8,7 @@ import {
   compareContractConfigurationSync,
   describeFreshness,
   describeContractDrift,
+  expectedContractSettingsFromConfig,
   loadDeploymentRecord,
   resolveDeploymentsFile,
   verifyContractConfigurationSync,
@@ -376,5 +377,106 @@ describe("verifyContractConfigurationSync", () => {
 
     expect(result).toEqual({ status: "unconfigured" });
     expect(mockReader).not.toHaveBeenCalled();
+  });
+});
+
+describe("expectedContractSettingsFromConfig", () => {
+  it("includes the configured USDC/XLM assets with manifest metadata", () => {
+    const settings = expectedContractSettingsFromConfig(
+      {
+        ESCROW_CONTRACT_ID: ESCROW_NEW,
+        DISPUTE_CONTRACT_ID: DISPUTE,
+        REPUTATION_CONTRACT_ID: REPUTATION,
+        USDC_CONTRACT_ID: "CUSDC" + "A".repeat(50),
+        XLM_CONTRACT_ID: "CXLM" + "B".repeat(51),
+        ARBITRATOR_ADDRESSES: "GADMIN",
+        DEFAULT_ASSET: "USDC",
+      },
+      {
+        ...DEPLOYED,
+        assets: {
+          USDC: { symbol: "USDC", decimals: 7 },
+          XLM: { symbol: "native", decimals: 7 },
+        },
+        config: {
+          escrow: { dispute_timeout_seconds: 604800 },
+          dispute: { arbitrators: ["GADMIN"], threshold: 1 },
+        },
+      },
+    );
+
+    expect(settings.assets).toEqual([
+      {
+        symbol: "USDC",
+        contractId: "CUSDC" + "A".repeat(50),
+        expectedSymbol: "USDC",
+        decimals: 7,
+      },
+      {
+        symbol: "XLM",
+        contractId: "CXLM" + "B".repeat(51),
+        expectedSymbol: "native",
+        decimals: 7,
+      },
+    ]);
+    expect(settings.arbitratorAddresses).toEqual(["GADMIN"]);
+    expect(settings.disputeThreshold).toBe(1);
+  });
+});
+
+describe("asset metadata drift", () => {
+  it("accepts the canonical USDC symbol and native XLM symbol", () => {
+    const result = compareContractConfigurationSync(
+      {
+        assets: [
+          {
+            symbol: "USDC",
+            contractId: "CUSDC" + "A".repeat(50),
+            expectedSymbol: "USDC",
+            decimals: 7,
+          },
+          {
+            symbol: "XLM",
+            contractId: "CXLM" + "B".repeat(51),
+            expectedSymbol: "native",
+            decimals: 7,
+          },
+        ],
+      },
+      {
+        assetMetadata: {
+          USDC: { symbol: "USDC", decimals: 7 },
+          XLM: { symbol: "native", decimals: 7 },
+        },
+      },
+    );
+    expect(result).toEqual({ status: "synced" });
+  });
+
+  it("reports asset symbol and decimals drift", () => {
+    const result = compareContractConfigurationSync(
+      {
+        assets: [
+          {
+            symbol: "USDC",
+            contractId: "CUSDC" + "A".repeat(50),
+            expectedSymbol: "USDC",
+            decimals: 7,
+          },
+        ],
+      },
+      {
+        assetMetadata: {
+          USDC: { symbol: "FAKE", decimals: 6 },
+        },
+      },
+    );
+    expect(result).toEqual({
+      status: "drifted",
+      mismatches: [
+        { field: "asset_USDC_symbol", expected: "USDC", actual: "FAKE" },
+        { field: "asset_USDC_decimals", expected: "7", actual: "6" },
+      ],
+    });
   });
 });
