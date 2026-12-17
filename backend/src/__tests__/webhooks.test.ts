@@ -165,6 +165,233 @@ describe("Webhook delivery and signature (issue #313)", () => {
     expect(calledUrls).not.toContain("https://service-b.com/hook");
   });
 
+  describe("Webhook decoupling and delivery metadata (issues #493, #494)", () => {
+    it("does not block dispatch when a webhook endpoint hangs and enforces AbortSignal timeout", async () => {
+      vi.useFakeTimers();
+      try {
+        let capturedSignal: AbortSignal | undefined;
+        const hangingFetch = vi.fn().mockImplementation((_url, options) => {
+          capturedSignal = options?.signal;
+          return new Promise(() => {
+            // never resolves
+          });
+        });
+
+        const mockStore: WebhookStore = {
+          webhookSubscription: {
+            findMany: vi.fn().mockResolvedValue([
+              {
+                id: "sub-hang",
+                url: "https://hanging.example/webhook",
+                secret: "sec-hang",
+                events: ["*"],
+                isActive: true,
+              },
+            ]),
+          },
+          webhookDelivery: {
+            create: vi.fn().mockImplementation(async (args) => ({ id: "del-hang", ...args.data })),
+            findMany: vi.fn().mockResolvedValue([]),
+            update: vi.fn(),
+          },
+        };
+
+        const dispatchPromise = dispatchWebhooksForEvent(
+          "escrow.funded",
+          { escrowId: "300" },
+          mockStore,
+          {
+            fetchFn: hangingFetch as unknown as typeof fetch,
+            fetchTimeoutMs: 1000,
+            maxRetries: 1,
+            initialDelayMs: 1,
+          },
+        );
+
+        // Indexer-side dispatch must resolve promptly without waiting on the hanging endpoint
+        await vi.advanceTimersByTimeAsync(0);
+        const resolved = await Promise.race([
+          dispatchPromise.then(() => true),
+          Promise.resolve(false),
+        ]);
+        expect(resolved).toBe(true);
+
+        // The fetch was invoked with an AbortSignal for timeout enforcement
+        expect(hangingFetch).toHaveBeenCalled();
+        expect(capturedSignal).toBeInstanceOf(AbortSignal);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("bounds concurrent webhook deliveries when processing pending deliveries", async () => {
+      let inFlight = 0;
+      let maxInFlight = 0;
+
+      const slowFetch = vi.fn().mockImplementation(async () => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        inFlight--;
+        return { ok: true, status: 200, statusText: "OK" };
+      });
+
+      const pending = Array.from({ length: 10 }, (_, i) => ({
+        id: `del-conc-${i}`,
+        url: `https://svc-${i}.example/webhook`,
+        secret: "sec",
+        event: "escrow.funded",
+        payload: JSON.stringify({ event: "escrow.funded", i }),
+        status: "PENDING_RETRY",
+        attempts: 1,
+        maxAttempts: 5,
+        nextRetryAt: new Date(Date.now() - 1000),
+      }));
+
+      const mockStore: WebhookStore = {
+        webhookDelivery: {
+          create: vi.fn(),
+          findMany: vi.fn().mockResolvedValue(pending),
+          update: vi.fn().mockImplementation(async (args) => args),
+        },
+      };
+
+      const result = await processPendingWebhookDeliveries(mockStore, {
+        fetchFn: slowFetch as unknown as typeof fetch,
+        concurrency: 3,
+      });
+
+      expect(result.processed).toBe(10);
+      expect(result.succeeded).toBe(10);
+      expect(maxInFlight).toBeLessThanOrEqual(3);
+    });
+
+    it("includes timestamp and stable delivery id headers and reuses delivery id across retries", async () => {
+      const capturedHeaders: Record<string, string>[] = [];
+      let attempts = 0;
+
+      const mockFetch = vi.fn().mockImplementation(async (_url, options) => {
+        capturedHeaders.push(options.headers);
+        attempts++;
+        if (attempts < 2) {
+          return { ok: false, status: 500, statusText: "Internal Server Error" };
+        }
+        return { ok: true, status: 200, statusText: "OK" };
+      });
+
+      const result = await deliverWebhookWithRetry(
+        "https://example.com/webhook",
+        payload,
+        secret,
+        "milestone.released",
+        {
+          fetchFn: mockFetch as unknown as typeof fetch,
+          sleepFn: vi.fn().mockResolvedValue(undefined),
+          maxRetries: 3,
+          initialDelayMs: 1,
+          deliveryId: "del-stable-123",
+        },
+      );
+
+      expect(result.success).toBe(true);
+      expect(capturedHeaders).toHaveLength(2);
+      for (const headers of capturedHeaders) {
+        expect(headers["X-Delivery-Id"]).toBe("del-stable-123");
+        expect(headers["X-Webhook-Timestamp"]).toBeDefined();
+        expect(headers["X-Signature-SHA256"]).toBeDefined();
+      }
+    });
+
+    it("never persists plaintext subscription secrets in delivery rows", async () => {
+      const secretValue = "super-secret-do-not-store";
+      const createdDeliveries: any[] = [];
+
+      const mockFetch = vi.fn().mockResolvedValue({ ok: false, status: 500, statusText: "Error" });
+
+      const mockStore: WebhookStore = {
+        webhookSubscription: {
+          findMany: vi.fn().mockResolvedValue([
+            {
+              id: "sub-secret",
+              url: "https://example.com/hook",
+              secret: secretValue,
+              events: ["*"],
+              isActive: true,
+            },
+          ]),
+        },
+        webhookDelivery: {
+          create: vi.fn().mockImplementation(async (args) => {
+            createdDeliveries.push(args.data);
+            return { id: "del-secret", ...args.data };
+          }),
+          findMany: vi.fn().mockResolvedValue([]),
+          update: vi.fn(),
+        },
+      };
+
+      await dispatchWebhooksForEvent(
+        "escrow.funded",
+        { escrowId: "400" },
+        mockStore,
+        {
+          fetchFn: mockFetch as unknown as typeof fetch,
+          maxRetries: 1,
+          initialDelayMs: 1,
+        },
+      );
+
+      expect(createdDeliveries.length).toBeGreaterThan(0);
+      for (const row of createdDeliveries) {
+        expect(JSON.stringify(row)).not.toContain(secretValue);
+        expect(row.secret).toBeUndefined();
+      }
+    });
+
+    it("prevents concurrent workers from double-delivering the same attempt", async () => {
+      const deliveredIds: string[] = [];
+      const mockFetch = vi.fn().mockImplementation(async (_url, options) => {
+        deliveredIds.push(options.headers["X-Delivery-Id"]);
+        return { ok: true, status: 200, statusText: "OK" };
+      });
+
+      const pending = [
+        {
+          id: "del-lock-1",
+          url: "https://example.com/hook",
+          secret: "sec",
+          event: "escrow.funded",
+          payload: JSON.stringify({ event: "escrow.funded" }),
+          status: "PENDING_RETRY",
+          attempts: 1,
+          maxAttempts: 5,
+          nextRetryAt: new Date(Date.now() - 1000),
+        },
+      ];
+
+      const mockStore: WebhookStore = {
+        webhookDelivery: {
+          create: vi.fn(),
+          findMany: vi.fn().mockResolvedValue(pending),
+          update: vi.fn().mockImplementation(async (args) => args),
+        },
+      };
+
+      const [r1, r2] = await Promise.all([
+        processPendingWebhookDeliveries(mockStore, {
+          fetchFn: mockFetch as unknown as typeof fetch,
+        }),
+        processPendingWebhookDeliveries(mockStore, {
+          fetchFn: mockFetch as unknown as typeof fetch,
+        }),
+      ]);
+
+      // Only one worker should have delivered the attempt
+      expect(deliveredIds.length).toBe(1);
+      expect(r1.processed + r2.processed).toBe(1);
+    });
+  });
+
   describe("Automated webhook retry worker and dead-letter queue (issue #379)", () => {
     it("records failed webhook deliveries into store with status PENDING_RETRY", async () => {
       const mockFetch = vi.fn().mockResolvedValue({ ok: false, status: 502, statusText: "Bad Gateway" });

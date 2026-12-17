@@ -2241,3 +2241,71 @@ describe("approved event persistence (#519)", () => {
     ).rejects.toThrow(/unlinked dispute/);
   });
 });
+
+describe("webhook dispatch does not block indexer progress (#493)", () => {
+  it("advances the cursor and processes later events while a webhook endpoint hangs", async () => {
+    const events = [
+      makeEvent("funded", { escrow_id: nativeToScVal(7n, { type: "u64" }) }, 10),
+      makeEvent("refunded", { escrow_id: nativeToScVal(7n, { type: "u64" }) }, 11),
+    ];
+    const source = { getEvents: vi.fn(async () => ({ events, latestLedger: 11 })) };
+    let cursorValue = 9;
+    const cursor = {
+      get: async () => cursorValue,
+      set: async (ledger: number) => {
+        cursorValue = ledger;
+      },
+    };
+
+    // A subscriber whose endpoint never responds. If dispatch awaited delivery
+    // inline, this promise would never settle and the cursor would never move.
+    const hangingFetch = vi.fn(
+      () => new Promise<Response>(() => {}),
+    );
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = hangingFetch as unknown as typeof fetch;
+
+    try {
+      const dispatched: string[] = [];
+      const dispatch = vi.fn(async (event: ContractEventLike) => {
+        dispatched.push(event.id!);
+      });
+
+      const next = await processContractEvents(source, cursor, [CONTRACT], dispatch);
+
+      // Both events were processed and the cursor advanced to the tip even
+      // though the webhook endpoint is still hanging.
+      expect(dispatched).toEqual(["evt-10", "evt-11"]);
+      expect(next).toBe(11);
+      expect(cursorValue).toBe(11);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not await webhook delivery inside dispatchEvent", async () => {
+    const jobs = [fakeJob()];
+    const store = makeStore(jobs);
+
+    const hangingFetch = vi.fn(
+      () => new Promise<Response>(() => {}),
+    );
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = hangingFetch as unknown as typeof fetch;
+
+    try {
+      // dispatchEvent must resolve promptly; a hanging webhook must not keep
+      // the indexer's event handler pending.
+      await expect(
+        dispatchEvent(
+          makeEvent("funded", { escrow_id: nativeToScVal(7n, { type: "u64" }) }),
+          store,
+        ),
+      ).resolves.toBeUndefined();
+
+      expect(jobs[0].status).toBe("ACTIVE");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});

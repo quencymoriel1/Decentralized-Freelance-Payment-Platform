@@ -45,6 +45,10 @@ import { withTransactionRetry } from "../lib/transactionRetry";
 import { requireAuth } from "../middleware/auth";
 import { validate } from "../middleware/validate";
 import { AppError } from "../middleware/errorHandler";
+import { readEscrowOnChain } from "../lib/escrowOnChain";
+
+/** Job statuses that may still be linked to a freshly created escrow. */
+const PRE_ESCROW_JOB_STATUSES = new Set(["OPEN", "ASSIGNED", "IN_PROGRESS", "CREATED"]);
 
 export const escrowRouter = Router();
 

@@ -783,30 +783,57 @@ model ArchivedJob {
 }
 
 // ---------------------------------------------------------------------------
-// Webhook Deliveries & Retries (issue #379)
+// Webhook Deliveries & Retries (issue #379, #493, #494)
+//
+// Durable outbox for webhook delivery. Rows are written by the indexer after
+// cursor persistence and drained asynchronously by a background worker with
+// bounded concurrency, so a slow/hanging subscriber can never block event
+// ingestion (#493).
+//
+// Secret material is never stored here (#494): the worker resolves the signing
+// secret from the referenced WebhookSubscription at delivery time. `deliveryId`
+// is stable across retries so subscribers can deduplicate, and the signature
+// covers timestamp + deliveryId + body.
 // ---------------------------------------------------------------------------
 enum WebhookDeliveryStatus {
+  PENDING
   PENDING_RETRY
+  IN_FLIGHT
   SUCCESS
   DEAD_LETTER
 }
 
 model WebhookDelivery {
   id             String                @id @default(cuid())
+  /// Stable id sent to subscribers (X-Webhook-Delivery-Id) and reused on every
+  /// retry so duplicate deliveries can be deduplicated (#494).
+  deliveryId     String                @unique @default(cuid())
+  /// Stable id of the source chain/domain event, for ordering and idempotency.
+  eventId        String?
   subscriptionId String?
   url            String
-  secret         String
   event          String
   payload        String
-  status         WebhookDeliveryStatus @default(PENDING_RETRY)
-  attempts       Int                   @default(1)
+  /// Timestamp included in the HMAC signature (X-Webhook-Timestamp) (#494).
+  timestamp      DateTime              @default(now())
+  status         WebhookDeliveryStatus @default(PENDING)
+  attempts       Int                   @default(0)
   maxAttempts    Int                   @default(5)
   nextRetryAt    DateTime              @default(now())
+  /// Lease-based locking so multiple worker replicas cannot deliver the same
+  /// attempt concurrently (#494).
+  leaseOwner     String?
+  leaseExpiresAt DateTime?
   responseCode   Int?
   lastError      String?
+  deliveredAt    DateTime?
   createdAt      DateTime              @default(now())
   updatedAt      DateTime              @updatedAt
 
+  // Retry polling: due rows in a retryable state.
   @@index([status, nextRetryAt])
+  // Lease expiry sweep for reclaiming abandoned IN_FLIGHT rows.
+  @@index([status, leaseExpiresAt])
   @@index([subscriptionId])
+  @@index([eventId])
 }

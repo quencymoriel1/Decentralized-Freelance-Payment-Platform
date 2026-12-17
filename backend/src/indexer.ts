@@ -69,7 +69,7 @@ import {
   maskAddresses,
 } from "./lib/notifications";
 import { invalidateFreelancerDirectory } from "./lib/cache";
-import { dispatchWebhooksForEvent } from "./lib/webhooks";
+import { enqueueWebhookEvent } from "./lib/webhooks";
 import {
   checkIndexerLagAlert,
   checkRetentionWindowAlert,
@@ -970,12 +970,15 @@ export async function dispatchEvent(
     }
   }
 
-  // Trigger webhooks for external subscribers (issue #313).
-  // Best-effort: delivery failures must never interrupt the indexer event stream.
+  // Queue webhooks for external subscribers (issue #313, #493).
+  // Delivery is decoupled from event processing: the event is persisted to the
+  // durable outbox and a background worker performs the HTTP calls with
+  // timeouts, bounded concurrency and retries. A slow or hanging subscriber can
+  // therefore never delay cursor advancement or subsequent ledger processing.
   try {
-    await dispatchWebhooksForEvent(name, data, store);
+    await enqueueWebhookEvent(name, data, store, eventKey);
   } catch (err) {
-    console.error(`[indexer] failed to dispatch webhooks for event ${name}:`, err);
+    console.error(`[indexer] failed to enqueue webhooks for event ${name}:`, err);
   }
 }
 

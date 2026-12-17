@@ -124,6 +124,35 @@ describe("Webhook API routes (issue #313)", () => {
     expect(list[0].id).toBe("sub-1");
   });
 
+  it("GET /api/webhooks never exposes subscription secrets in list responses", async () => {
+    h.findMany.mockResolvedValue([
+      {
+        id: "sub-1",
+        url: "https://a.com/hook",
+        secret: "super-secret-value-1",
+        events: ["*"],
+        isActive: true,
+      },
+      {
+        id: "sub-2",
+        url: "https://b.com/hook",
+        secret: "super-secret-value-2",
+        events: ["milestone_released"],
+        isActive: true,
+      },
+    ]);
+
+    const res = await fetch(`${baseUrl}/api/webhooks`);
+    expect(res.status).toBe(200);
+    const raw = await res.text();
+    expect(raw).not.toContain("super-secret-value-1");
+    expect(raw).not.toContain("super-secret-value-2");
+    const list = JSON.parse(raw) as Array<Record<string, unknown>>;
+    for (const item of list) {
+      expect(item).not.toHaveProperty("secret");
+    }
+  });
+
   it("GET /api/webhooks/:id returns subscription details or 404", async () => {
     h.findUnique.mockResolvedValueOnce({
       id: "sub-1",
@@ -140,6 +169,66 @@ describe("Webhook API routes (issue #313)", () => {
     h.findUnique.mockResolvedValueOnce(null);
     const notFoundRes = await fetch(`${baseUrl}/api/webhooks/unknown-id`);
     expect(notFoundRes.status).toBe(404);
+  });
+
+  it("GET /api/webhooks/:id redacts the subscription secret from responses", async () => {
+    h.findUnique.mockResolvedValueOnce({
+      id: "sub-1",
+      url: "https://a.com/hook",
+      secret: "detail-secret-value-xyz",
+      events: ["*"],
+      isActive: true,
+    });
+
+    const res = await fetch(`${baseUrl}/api/webhooks/sub-1`);
+    expect(res.status).toBe(200);
+    const raw = await res.text();
+    expect(raw).not.toContain("detail-secret-value-xyz");
+    const body = JSON.parse(raw) as Record<string, unknown>;
+    expect(body).not.toHaveProperty("secret");
+  });
+
+  it("does not log subscription secrets when creating a webhook", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      h.create.mockImplementationOnce(async ({ data }) => data);
+      const res = await fetch(`${baseUrl}/api/webhooks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: "https://logs.example.com/hook" }),
+      });
+      expect(res.status).toBe(201);
+      const { secret } = (await res.json()) as { secret: string };
+      expect(secret).toMatch(/^[a-f0-9]{64}$/);
+
+      const logged = [
+        ...logSpy.mock.calls,
+        ...errorSpy.mock.calls,
+        ...warnSpy.mock.calls,
+      ]
+        .flat()
+        .map((arg) => (typeof arg === "string" ? arg : JSON.stringify(arg)))
+        .join("\n");
+      expect(logged).not.toContain(secret);
+    } finally {
+      logSpy.mockRestore();
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("exposes stable delivery metadata (delivery id and timestamp) for deliveries", async () => {
+    const { buildWebhookDeliveryMetadata } = await import("../lib/webhooks");
+    const first = buildWebhookDeliveryMetadata("evt-123");
+    const second = buildWebhookDeliveryMetadata("evt-123");
+
+    expect(first.deliveryId).toBeTruthy();
+    expect(first.timestamp).toBeTypeOf("number");
+    expect(Number.isFinite(first.timestamp)).toBe(true);
+    // Retries for the same event reuse the same delivery id for subscriber deduplication.
+    expect(second.deliveryId).toBe(first.deliveryId);
   });
 
   it("DELETE /api/webhooks/:id removes the subscription", async () => {

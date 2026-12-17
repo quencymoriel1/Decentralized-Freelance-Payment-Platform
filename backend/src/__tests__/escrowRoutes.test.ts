@@ -38,11 +38,13 @@ process.env.JWT_SECRET = "test_secret_that_is_at_least_32_chars_long!";
 const builtTxs = vi.hoisted(() => [] as unknown[]);
 
 const h = vi.hoisted(() => ({
-  job: { update: vi.fn(), findUnique: vi.fn() },
+  job: { update: vi.fn(), updateMany: vi.fn(), findUnique: vi.fn(), findFirst: vi.fn() },
   user: { findUnique: vi.fn() },
   milestone: { deleteMany: vi.fn(), createMany: vi.fn() },
   deliverable: { count: vi.fn() },
+  indexerDeadLetter: { deleteMany: vi.fn(), findMany: vi.fn() },
   buildCreateArgs: vi.fn(),
+  readEscrow: vi.fn(),
 }));
 
 vi.mock("../db", () => ({
@@ -51,8 +53,14 @@ vi.mock("../db", () => ({
     user: h.user,
     milestone: h.milestone,
     deliverable: h.deliverable,
+    indexerDeadLetter: h.indexerDeadLetter,
     $transaction: (fn: (tx: unknown) => unknown) =>
-      fn({ milestone: h.milestone, job: h.job, deliverable: h.deliverable }),
+      fn({
+        milestone: h.milestone,
+        job: h.job,
+        deliverable: h.deliverable,
+        indexerDeadLetter: h.indexerDeadLetter,
+      }),
   },
 }));
 
@@ -124,12 +132,17 @@ afterAll(async () => {
 beforeEach(() => {
   builtTxs.length = 0;
   h.job.update.mockReset();
+  h.job.updateMany.mockReset();
   h.job.findUnique.mockReset();
+  h.job.findFirst.mockReset();
   h.user.findUnique.mockReset();
   h.milestone.deleteMany.mockReset();
   h.milestone.createMany.mockReset();
   h.deliverable.count.mockReset();
+  h.indexerDeadLetter.deleteMany.mockReset();
+  h.indexerDeadLetter.findMany.mockReset();
   h.buildCreateArgs.mockReset();
+  h.readEscrow.mockReset();
   // `requireAuth` loads the caller's current session before the request handler.
   h.user.findUnique.mockResolvedValue({ id: "auth_user", sessions: [] });
 });
@@ -274,7 +287,9 @@ describe("POST /api/escrow/build/create — job asset", () => {
   const job = {
     asset: "XLM",
     client: { stellarAddress: CLIENT },
-    milestones: [{ amount: { toString: () => "0.1" }, deadline: null }],
+    freelancer: { stellarAddress: CLIENT },
+    escrowId: null,
+    milestones: [{ index: 0, amount: { toString: () => "0.1" }, deadline: null }],
   };
 
   it("encodes the configured SAC and asset precision from the job", async () => {
@@ -350,6 +365,237 @@ describe("POST /api/escrow/sync/:jobId — escrowId validation", () => {
 
     expect(synced).toBe(indexed);
     expect(synced).toBe("ACTIVE");
+  });
+});
+
+describe("POST /api/escrow/sync/:jobId — on-chain verification (issue #495)", () => {
+  const FREELANCER = Keypair.random().publicKey();
+  const OTHER = Keypair.random().publicKey();
+
+  const job = {
+    id: "job_1",
+    asset: "XLM",
+    escrowId: null,
+    client: { stellarAddress: CLIENT },
+    freelancer: { stellarAddress: FREELANCER },
+    milestones: [
+      { index: 0, amount: { toString: () => "0.1" } },
+      { index: 1, amount: { toString: () => "0.2" } },
+    ],
+  };
+
+  const onChainEscrow = {
+    client: CLIENT,
+    freelancer: FREELANCER,
+    token: ESCROW_CONTRACT,
+    status: "Funded",
+    milestones: [
+      { amount: 1_000_000n },
+      { amount: 2_000_000n },
+    ],
+  };
+
+  it("rejects a non-existent escrow without modifying the job", async () => {
+    h.job.findUnique.mockResolvedValue(job);
+    h.readEscrow.mockResolvedValue(null);
+
+    const res = await post("/sync/job_1", { escrowId: 7 });
+
+    expect(res.status).toBe(404);
+    expect(h.job.update).not.toHaveBeenCalled();
+    expect(h.job.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("rejects an unfunded escrow without modifying the job", async () => {
+    h.job.findUnique.mockResolvedValue(job);
+    h.readEscrow.mockResolvedValue({ ...onChainEscrow, status: "Pending" });
+
+    const res = await post("/sync/job_1", { escrowId: 7 });
+
+    expect(res.status).toBe(400);
+    expect(h.job.update).not.toHaveBeenCalled();
+  });
+
+  it("rejects an escrow whose client does not match the job client", async () => {
+    h.job.findUnique.mockResolvedValue(job);
+    h.readEscrow.mockResolvedValue({ ...onChainEscrow, client: OTHER });
+
+    const res = await post("/sync/job_1", { escrowId: 7 });
+
+    expect(res.status).toBe(400);
+    expect(h.job.update).not.toHaveBeenCalled();
+  });
+
+  it("rejects an escrow whose token does not match the job asset", async () => {
+    h.job.findUnique.mockResolvedValue(job);
+    h.readEscrow.mockResolvedValue({ ...onChainEscrow, token: OTHER });
+
+    const res = await post("/sync/job_1", { escrowId: 7 });
+
+    expect(res.status).toBe(400);
+    expect(h.job.update).not.toHaveBeenCalled();
+  });
+
+  it("rejects an escrow whose milestones do not match the job", async () => {
+    h.job.findUnique.mockResolvedValue(job);
+    h.readEscrow.mockResolvedValue({
+      ...onChainEscrow,
+      milestones: [{ amount: 1_000_000n }],
+    });
+
+    const res = await post("/sync/job_1", { escrowId: 7 });
+
+    expect(res.status).toBe(400);
+    expect(h.job.update).not.toHaveBeenCalled();
+  });
+
+  it("rejects an escrow already linked to another job", async () => {
+    h.job.findUnique.mockResolvedValue(job);
+    h.readEscrow.mockResolvedValue(onChainEscrow);
+    h.job.findFirst.mockResolvedValue({ id: "job_other", escrowId: 7n });
+
+    const res = await post("/sync/job_1", { escrowId: 7 });
+
+    expect(res.status).toBe(409);
+    expect(h.job.update).not.toHaveBeenCalled();
+  });
+
+  it("rejects a concurrent duplicate link detected atomically at update time", async () => {
+    h.job.findUnique.mockResolvedValue(job);
+    h.readEscrow.mockResolvedValue(onChainEscrow);
+    h.job.findFirst.mockResolvedValue(null);
+    // Another request won the race between the check and the update.
+    h.job.updateMany.mockResolvedValue({ count: 0 });
+
+    const res = await post("/sync/job_1", { escrowId: 7 });
+
+    expect(res.status).toBe(409);
+    expect(h.job.update).not.toHaveBeenCalled();
+  });
+
+  it("is idempotent when the job is already linked to the same escrow", async () => {
+    h.job.findUnique.mockResolvedValue({ ...job, escrowId: 7n, status: FUNDED_JOB_STATUS });
+    h.readEscrow.mockResolvedValue(onChainEscrow);
+    h.job.findFirst.mockResolvedValue({ id: "job_1", escrowId: 7n });
+    h.job.updateMany.mockResolvedValue({ count: 1 });
+
+    const res = await post("/sync/job_1", { escrowId: 7 });
+
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe("ACTIVE");
+  });
+
+  it("preserves dead-letter rows instead of deleting by error string", async () => {
+    h.job.findUnique.mockResolvedValue(job);
+    h.readEscrow.mockResolvedValue(onChainEscrow);
+    h.job.findFirst.mockResolvedValue(null);
+    h.job.updateMany.mockResolvedValue({ count: 1 });
+
+    const res = await post("/sync/job_1", { escrowId: 7 });
+
+    expect(res.status).toBe(200);
+    expect(h.indexerDeadLetter.deleteMany).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /api/escrow/build/create — freelancer, escrow and milestone validation (issue #496)", () => {
+  const FREELANCER = Keypair.random().publicKey();
+  const OTHER = Keypair.random().publicKey();
+
+  const baseJob = {
+    id: "job_1",
+    asset: "XLM",
+    escrowId: null,
+    client: { stellarAddress: CLIENT },
+    freelancer: { stellarAddress: FREELANCER },
+    milestones: [
+      { index: 0, amount: { toString: () => "0.1" }, deadline: null },
+      { index: 1, amount: { toString: () => "0.2" }, deadline: null },
+    ],
+  };
+
+  it("rejects a job with no assigned freelancer", async () => {
+    h.job.findUnique.mockResolvedValue({ ...baseJob, freelancer: null });
+
+    const res = await post("/build/create", {
+      jobId: "job_1",
+      freelancerAddress: FREELANCER,
+      expiryTimestamp: 2_000,
+    });
+
+    expect(res.status).toBe(400);
+    expect(h.buildCreateArgs).not.toHaveBeenCalled();
+  });
+
+  it("rejects a freelancerAddress that does not match the job's freelancer", async () => {
+    h.job.findUnique.mockResolvedValue(baseJob);
+
+    const res = await post("/build/create", {
+      jobId: "job_1",
+      freelancerAddress: OTHER,
+      expiryTimestamp: 2_000,
+    });
+
+    expect(res.status).toBe(400);
+    expect(h.buildCreateArgs).not.toHaveBeenCalled();
+  });
+
+  it("rejects a job that already has an escrowId", async () => {
+    h.job.findUnique.mockResolvedValue({ ...baseJob, escrowId: 12n });
+
+    const res = await post("/build/create", {
+      jobId: "job_1",
+      freelancerAddress: FREELANCER,
+      expiryTimestamp: 2_000,
+    });
+
+    expect(res.status).toBe(409);
+    expect(h.buildCreateArgs).not.toHaveBeenCalled();
+  });
+
+  it("rejects non-contiguous milestone indices", async () => {
+    h.job.findUnique.mockResolvedValue({
+      ...baseJob,
+      milestones: [
+        { index: 0, amount: { toString: () => "0.1" }, deadline: null },
+        { index: 2, amount: { toString: () => "0.2" }, deadline: null },
+      ],
+    });
+
+    const res = await post("/build/create", {
+      jobId: "job_1",
+      freelancerAddress: FREELANCER,
+      expiryTimestamp: 2_000,
+    });
+
+    expect(res.status).toBe(400);
+    expect(h.buildCreateArgs).not.toHaveBeenCalled();
+  });
+
+  it("encodes milestones in deterministic index order regardless of row order", async () => {
+    h.job.findUnique.mockResolvedValue({
+      ...baseJob,
+      milestones: [
+        { index: 1, amount: { toString: () => "0.2" }, deadline: null },
+        { index: 0, amount: { toString: () => "0.1" }, deadline: null },
+      ],
+    });
+
+    const res = await post("/build/create", {
+      jobId: "job_1",
+      freelancerAddress: FREELANCER,
+      expiryTimestamp: 2_000,
+    });
+
+    expect(res.status).toBe(200);
+    expect(h.buildCreateArgs).toHaveBeenCalledWith(
+      expect.objectContaining({
+        milestones: [
+          { amount: 1_000_000n, deadline: 2_000n },
+          { amount: 2_000_000n, deadline: 2_000n },
+        ],
+      }),
+    );
   });
 });
 
